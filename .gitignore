@@ -1,0 +1,16 @@
+node_modules/
+.next/
+out/
+.env
+.env.local
+.env.*.local
+.qpay-data/
+.cuepay-data/
+data/*.sqlite*
+coverage/
+*.log
+.DS_Store
+
+node_modules/
+.next/
+.env.local

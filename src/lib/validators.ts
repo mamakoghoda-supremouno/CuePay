@@ -1,0 +1,184 @@
+import { z } from "zod";
+
+const BLOCKED_EMAIL_DOMAINS = new Set([
+  "gamil.com",
+  "gmial.com",
+  "gmal.com",
+  "gnail.com",
+  "gmaill.com",
+  "gmail.co",
+  "gmail.con",
+  "gmail.cm",
+  "yaho.com",
+  "yahoo.con",
+  "hotmial.com",
+  "outlok.com",
+  "example.com",
+  "test.com",
+  "fake.com",
+  "invalid.com",
+  "localhost",
+]);
+
+const EMAIL_STRICT_REGEX =
+  /^[a-z0-9](?:[a-z0-9._+-]*[a-z0-9])?@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
+
+/**
+ * Strict email validation:
+ * - Accepts valid Gmail & legitimate email addresses
+ * - Rejects blank values, malformed addresses, consecutive dots, and common typos/fake domains
+ */
+export function isValidEmailAddress(raw: string | null | undefined): boolean {
+  if (!raw || typeof raw !== "string") return false;
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized || normalized.length > 254) return false;
+  const parts = normalized.split("@");
+  if (parts.length !== 2) return false;
+  const [localFull, domain] = parts;
+  if (!localFull || !domain || BLOCKED_EMAIL_DOMAINS.has(domain)) return false;
+  const baseLocal = localFull.split("+")[0];
+  if (baseLocal.length < 2 || baseLocal.length > 64) return false;
+  if (baseLocal.includes("..") || domain.includes("..")) return false;
+  const tld = domain.split(".").pop() || "";
+  if (tld.length < 2 || !/^[a-z]+$/.test(tld)) return false;
+  return EMAIL_STRICT_REGEX.test(normalized);
+}
+
+/** Backwards-compatible alias */
+export const isValidGmailAddress = isValidEmailAddress;
+
+const emailField = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .min(1, "A valid email address is required")
+  .refine((val) => isValidEmailAddress(val), {
+    message: "Please enter a valid Gmail or email address (typos or fake domains are not allowed)",
+  });
+
+/**
+ * Manager Sign Up: Email (Gmail) + Private Password (club name optional, set later in Manager's Vault).
+ */
+export const accountRegisterSchema = z.object({
+  email: emailField,
+  password: z
+    .string()
+    .min(8, "Password must be at least 8 characters long")
+    .max(128, "Password is too long"),
+  clubName: z.string().trim().max(100).optional(),
+  role: z.enum(["manager", "waiter"]).optional().default("manager"),
+});
+
+export const emailCheckSchema = z.object({
+  email: emailField,
+});
+
+export const setupPasswordSchema = z.object({
+  email: emailField,
+  password: z
+    .string()
+    .min(8, "Password must be at least 8 characters long")
+    .max(128, "Password is too long"),
+});
+
+export const passwordLoginSchema = z.object({
+  email: emailField,
+  password: z.string().min(1, "Please enter your password").max(128),
+});
+
+export const resetPasswordOtpSchema = z
+  .object({
+    email: emailField,
+    code: z
+      .string()
+      .trim()
+      .regex(/^\d{6}$/, "Please enter the exact 6-digit verification code from your email"),
+    newPassword: z
+      .string()
+      .min(8, "New password must be at least 8 characters long")
+      .max(128, "Password is too long"),
+    confirmPassword: z.string().max(128).optional(),
+  })
+  .refine((d) => d.confirmPassword === undefined || d.newPassword === d.confirmPassword, {
+    message: "New password and confirmation do not match",
+    path: ["confirmPassword"],
+  });
+
+export const changePasswordSchema = z
+  .object({
+    currentPassword: z.string().min(1, "Please enter your current password").max(128),
+    newPassword: z
+      .string()
+      .min(8, "New password must be at least 8 characters long")
+      .max(128, "Password is too long"),
+    confirmPassword: z.string().min(1, "Please confirm your new password").max(128),
+  })
+  .refine((d) => d.newPassword === d.confirmPassword, {
+    message: "New password and confirmation do not match",
+    path: ["confirmPassword"],
+  });
+
+/**
+ * Step 1 of OTP Authentication (Owner Panel & optional Manager Password Reset)
+ */
+export const otpRequestSchema = z.object({
+  email: emailField,
+  scope: z.enum(["manager", "owner"]).optional().default("owner"),
+});
+
+/**
+ * Step 2 of OTP Authentication (Owner Panel)
+ */
+export const otpVerifySchema = z.object({
+  email: emailField,
+  code: z
+    .string()
+    .trim()
+    .regex(/^\d{6}$/, "Please enter the exact 6-digit verification code from your email"),
+  scope: z.enum(["manager", "owner"]).optional().default("owner"),
+});
+
+export const ownerAccountActionSchema = z.object({
+  accountId: z.string().min(1),
+  action: z.enum(["approve", "extend_1m", "extend_3m", "extend_1y", "suspend", "activate", "delete"]),
+});
+
+export const startGameSchema = z.object({
+  tableId: z.string().min(1),
+  clubSlug: z.string().max(80).optional(),
+  playerCount: z.number().int().min(1).max(20).optional().default(2),
+});
+
+export const endGameSchema = z.object({
+  sessionToken: z.string().optional(),
+  action: z.enum(["request", "approve", "reject"]).optional(),
+});
+
+export const settlePaymentSchema = z.object({
+  method: z.enum(["khalti", "esewa", "bank_qr", "qr", "cash"]),
+});
+
+export const updatePlayersSchema = z.object({
+  playerCount: z.number().int().min(1).max(20),
+});
+
+export const themeSchema = z.object({
+  theme: z.enum(["dark", "gray", "light"]),
+});
+
+export const vaultConfigSchema = z.object({
+  clubName: z.string().trim().min(2, "Club name must be at least 2 characters").max(100).optional(),
+  activeTableCount: z.number().int().min(1).max(30).optional(),
+  ratePerMinutePaisa: z.number().int().min(0).max(500_000).optional(),
+  esewaQrImage: z.string().max(4_000_000).nullable().optional(),
+  khaltiQrImage: z.string().max(4_000_000).nullable().optional(),
+  bankQrImage: z.string().max(4_000_000).nullable().optional(),
+  theme: z.enum(["dark", "gray", "light"]).optional(),
+});
+
+export const tableConfigSchema = z.object({
+  tableId: z.string().min(1),
+  name: z.string().trim().min(1).max(60).optional(),
+  customRatePerMinutePaisa: z.number().int().min(0).max(500_000).nullable().optional(),
+  customQrImage: z.string().max(4_000_000).nullable().optional(),
+});

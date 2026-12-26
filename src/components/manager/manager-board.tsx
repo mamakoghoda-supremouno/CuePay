@@ -1,0 +1,1695 @@
+"use client";
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import QRCode from "qrcode";
+import {
+  AlertTriangle,
+  Banknote,
+  Bell,
+  Building2,
+  CheckCircle2,
+  Clock,
+  Download,
+  ExternalLink,
+  History,
+  KeyRound,
+  LogOut,
+  Monitor,
+  QrCode,
+  Radio,
+  Smartphone,
+  Upload,
+  Vault,
+  Volume2,
+  VolumeX,
+  Wallet,
+} from "lucide-react";
+import { BrandLogo } from "@/components/brand-logo";
+import { ThemeSwitcher } from "@/components/theme-provider";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Modal } from "@/components/ui/modal";
+import { ChangePasswordForm } from "@/components/manager/change-password-form";
+import { EndGameRequestRow, PaymentQueueRow, TableCard } from "@/components/manager/table-card";
+import { VaultDrawer, type VaultTab } from "@/components/manager/vault-drawer";
+import { calculatePayAsYouGoBill } from "@/lib/billing";
+import { getSyncedNow, startClockSync } from "@/lib/clock-sync";
+import { isFirebaseConfigured, subscribeClubSessions, subscribeClubTables } from "@/lib/firebase";
+import { formatDurationReadable, formatNepalTime, formatNpr } from "@/lib/money";
+import type {
+  HouseAccount,
+  HouseConfig,
+  LiveTableCardData,
+  SettledBillRecord,
+  SettlementMethod,
+} from "@/lib/types";
+
+type PaymentQrMethod = "esewa" | "khalti" | "bank_qr";
+
+const PAYMENT_QR_MODES: Array<{
+  method: PaymentQrMethod;
+  configKey: "esewaQrImage" | "khaltiQrImage" | "bankQrImage";
+  label: string;
+  shortLabel: string;
+  activeClass: string;
+  idleClass: string;
+  confirmClass: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
+  {
+    method: "esewa",
+    configKey: "esewaQrImage",
+    label: "eSewa QR",
+    shortLabel: "eSewa QR",
+    activeClass: "border-emerald-500 bg-emerald-500 text-slate-950 font-bold",
+    idleClass: "border-emerald-500/35 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20",
+    confirmClass: "border-emerald-500/50 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30",
+    icon: Smartphone,
+  },
+  {
+    method: "khalti",
+    configKey: "khaltiQrImage",
+    label: "Khalti QR",
+    shortLabel: "Khalti QR",
+    activeClass: "border-purple-500 bg-purple-500 text-white font-bold",
+    idleClass: "border-purple-500/35 bg-purple-500/10 text-purple-200 hover:bg-purple-500/20",
+    confirmClass: "border-purple-500/50 bg-purple-500/20 text-purple-200 hover:bg-purple-500/30",
+    icon: Wallet,
+  },
+  {
+    method: "bank_qr",
+    configKey: "bankQrImage",
+    label: "Bank / Business QR",
+    shortLabel: "Bank QR",
+    activeClass: "border-sky-500 bg-sky-500 text-slate-950 font-bold",
+    idleClass: "border-sky-500/35 bg-sky-500/10 text-sky-200 hover:bg-sky-500/20",
+    confirmClass: "border-sky-500/50 bg-sky-500/20 text-sky-200 hover:bg-sky-500/30",
+    icon: Building2,
+  },
+];
+
+interface DashboardSnapshot {
+  serverTime: string;
+  baseUrl?: string;
+  config: HouseConfig;
+  tables: LiveTableCardData[];
+  queuedBills: LiveTableCardData[];
+  endGameRequests: LiveTableCardData[];
+  stats: {
+    totalTables: number;
+    availableTables: number;
+    activeTables: number;
+    queuedTables: number;
+    endRequestCount: number;
+    queuedTotalPaisa: number;
+    todayCashPaisa: number;
+    todayQrPaisa: number;
+    todayKhaltiPaisa: number;
+    todayEsewaPaisa: number;
+    todayBankQrPaisa: number;
+    todayTotalPaisa: number;
+    todaySettledCount: number;
+  };
+  recentSettled: SettledBillRecord[];
+}
+
+function getNepalDateKey(iso?: string | null): string {
+  const date = iso ? new Date(iso) : new Date();
+  if (Number.isNaN(date.getTime())) return "";
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kathmandu",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(date);
+}
+
+function recomputeSnapshotDerived(snap: DashboardSnapshot, tables: LiveTableCardData[]): DashboardSnapshot {
+  const queuedBills = tables.filter((t) => t.status === "awaiting_payment" && t.activeSession);
+  const endGameRequests = tables.filter(
+    (t) => t.status === "active" && Boolean(t.activeSession?.endRequestedAt)
+  );
+  return {
+    ...snap,
+    tables,
+    queuedBills,
+    endGameRequests,
+    stats: {
+      ...snap.stats,
+      totalTables: tables.length,
+      availableTables: tables.filter((t) => t.status === "available").length,
+      activeTables: tables.filter((t) => t.status === "active").length,
+      queuedTables: queuedBills.length,
+      endRequestCount: endGameRequests.length,
+      queuedTotalPaisa: queuedBills.reduce((sum, t) => sum + (t.activeSession?.currentAmountPaisa ?? 0), 0),
+    },
+  };
+}
+
+function formatPaymentMethodLabel(method: SettlementMethod): string {
+  switch (method) {
+    case "khalti":
+      return "Khalti";
+    case "esewa":
+      return "eSewa";
+    case "bank_qr":
+      return "Bank / Business QR";
+    case "qr":
+      return "QR Pay";
+    case "cash":
+      return "Cash";
+  }
+}
+
+function playSubtleChime(urgent = false) {
+  try {
+    const AudioCtx =
+      window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = urgent ? "triangle" : "sine";
+    osc.frequency.setValueAtTime(urgent ? 780 : 660, now);
+    osc.frequency.exponentialRampToValueAtTime(urgent ? 1040 : 880, now + 0.16);
+    gain.gain.setValueAtTime(urgent ? 0.11 : 0.08, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.42);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.43);
+  } catch {
+    // ignore browser autoplay restriction
+  }
+}
+
+/**
+ * Isolated QR image viewer with broken-image protection and clear fallback notice when not uploaded yet.
+ */
+const PaymentQrViewer = React.memo(function PaymentQrViewer({
+  method,
+  config,
+  onOpenVaultPaymentTab,
+}: {
+  method: PaymentQrMethod;
+  config: HouseConfig;
+  onOpenVaultPaymentTab: () => void;
+}) {
+  const [imgFailed, setImgFailed] = useState(false);
+  const mode = PAYMENT_QR_MODES.find((m) => m.method === method) || PAYMENT_QR_MODES[0];
+  const imageSrc = config[mode.configKey] || null;
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [method, imageSrc]);
+
+  if (!imageSrc || imgFailed) {
+    return (
+      <div className="rounded-2xl border border-dashed border-slate-700 bg-slate-950/75 p-5 text-center space-y-3">
+        <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-slate-900 border border-slate-800">
+          <QrCode className="h-5 w-5 text-slate-400" />
+        </div>
+        <div className="space-y-1">
+          <p className="text-sm font-semibold text-white">
+            {imgFailed ? `${mode.label} image could not be loaded` : `${mode.label} not uploaded yet`}
+          </p>
+          <p className="text-xs text-slate-400 leading-relaxed">
+            Upload your club&apos;s {mode.label} inside{" "}
+            <strong className="text-emerald-400">Manager&apos;s Vault → Payment QRs</strong> to display it here.
+          </p>
+        </div>
+        <Button size="sm" variant="secondary" onClick={onOpenVaultPaymentTab}>
+          <Upload className="h-3.5 w-3.5 text-emerald-400" /> Upload {mode.label}
+        </Button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col items-center gap-2.5 rounded-2xl border border-emerald-500/30 bg-white p-4">
+      <span className="text-xs font-extrabold uppercase tracking-wider text-slate-900">
+        {config.clubName} • {mode.label}
+      </span>
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img
+        key={`${method}-${imageSrc.length}`}
+        src={imageSrc}
+        alt={`${config.clubName} ${mode.label}`}
+        onError={() => setImgFailed(true)}
+        className="max-h-60 w-auto max-w-[260px] object-contain rounded-lg"
+      />
+      <span className="text-[11px] font-semibold text-slate-600">
+        Scan with {mode.shortLabel} to pay
+      </span>
+    </div>
+  );
+});
+
+export function ManagerBoard({
+  account,
+  onLocked,
+  onForceLockout,
+}: {
+  account: HouseAccount;
+  onLocked: () => void;
+  onForceLockout: () => void;
+}) {
+  const [data, setData] = useState<DashboardSnapshot | null>(null);
+  const dataRef = useRef<DashboardSnapshot | null>(null);
+  dataRef.current = data;
+
+  const [loading, setLoading] = useState(true);
+  const [realtimeLive, setRealtimeLive] = useState(false);
+  const [soundOn, setSoundOn] = useState(true);
+  const [tvMode, setTvMode] = useState(false);
+  const soundOnRef = useRef(true);
+  soundOnRef.current = soundOn;
+
+  const [toasts, setToasts] = useState<Array<{ id: string; text: string; tone: "emerald" | "amber" | "rose" }>>([]);
+
+  // Stable modal & drawer state (NEVER auto-dismissed by background snapshots or timer ticks)
+  const [vaultOpen, setVaultOpen] = useState(false);
+  const [vaultInitialTab, setVaultInitialTab] = useState<VaultTab>("pricing");
+  const [changePwOpen, setChangePwOpen] = useState(false);
+
+  // Standalone Quick Payment QR Modal (eSewa QR / Khalti QR / Bank QR — manual close via × only)
+  const [quickQrMethod, setQuickQrMethod] = useState<PaymentQrMethod | null>(null);
+
+  // Shared Manager & Waiter Payment Settlement Modal (manual close via × only)
+  const [settleModal, setSettleModal] = useState<{
+    table: LiveTableCardData;
+    settledMethod: SettlementMethod | null;
+  } | null>(null);
+  const [selectedQrMethod, setSelectedQrMethod] = useState<PaymentQrMethod>("esewa");
+  const settleModalRef = useRef(settleModal);
+  settleModalRef.current = settleModal;
+  const tvModeRef = useRef(false);
+  tvModeRef.current = tvMode;
+
+  // Direct Staff End Game Confirmation Modal
+  const [endTarget, setEndTarget] = useState<LiveTableCardData | null>(null);
+
+  // Scannable Digital Table QR Modal
+  const [qrModalTable, setQrModalTable] = useState<{ table: LiveTableCardData; imgUrl: string } | null>(null);
+
+  // Recent Settled History Modal
+  const [historyOpen, setHistoryOpen] = useState(false);
+
+  // Non-blocking inline sync counter & in-flight optimistic table tracker
+  const [pendingSyncCount, setPendingSyncCount] = useState(0);
+  const inFlightTableIdsRef = useRef<Set<string>>(new Set());
+  const prevEndReqIdsRef = useRef<Set<string>>(new Set());
+
+  // Keep latest callbacks in refs so Firestore onSnapshot effect subscribes STRICTLY ONCE per clubId
+  const onLockedRef = useRef(onLocked);
+  onLockedRef.current = onLocked;
+  const onForceLockoutRef = useRef(onForceLockout);
+  onForceLockoutRef.current = onForceLockout;
+
+  const pushToast = useCallback((text: string, tone: "emerald" | "amber" | "rose" = "emerald") => {
+    const id = `${Date.now()}-${Math.random()}`;
+    setToasts((prev) => [{ id, text, tone }, ...prev].slice(0, 4));
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 5500);
+  }, []);
+
+  const closeAllOverlays = useCallback(() => {
+    setVaultOpen(false);
+    setChangePwOpen(false);
+    setQuickQrMethod(null);
+    setSettleModal(null);
+    setEndTarget(null);
+    setQrModalTable(null);
+    setHistoryOpen(false);
+  }, []);
+
+  const pickDefaultQrMethod = useCallback((cfg?: HouseConfig | null): PaymentQrMethod => {
+    if (cfg?.esewaQrImage) return "esewa";
+    if (cfg?.khaltiQrImage) return "khalti";
+    if (cfg?.bankQrImage) return "bank_qr";
+    return "esewa";
+  }, []);
+
+  const openSettleForTable = useCallback(
+    (table: LiveTableCardData) => {
+      setSelectedQrMethod(pickDefaultQrMethod(dataRef.current?.config));
+      setSettleModal({ table, settledMethod: null });
+    },
+    [pickDefaultQrMethod]
+  );
+
+  const loadOverview = useCallback(
+    async (autoOpenEndedTableId?: string) => {
+      try {
+        const res = await fetch("/api/dashboard/overview", { cache: "no-store" });
+        if (res.status === 401 || res.status === 402 || res.status === 403) {
+          const errJson = await res.json().catch(() => ({}));
+          closeAllOverlays();
+          if (errJson?.code === "ACCOUNT_SUSPENDED") {
+            onForceLockoutRef.current();
+          } else {
+            onLockedRef.current();
+          }
+          return;
+        }
+        if (!res.ok) return;
+        const json = (await res.json()) as DashboardSnapshot;
+        setData(json);
+
+        // Chime + toast if a new player End Game request just arrived
+        const nextReqIds = new Set(json.endGameRequests.map((t) => t.id));
+        for (const t of json.endGameRequests) {
+          if (!prevEndReqIdsRef.current.has(t.id)) {
+            if (soundOnRef.current) playSubtleChime(true);
+            pushToast(`${t.name} — Player requested End Game! Confirm on table card.`, "rose");
+          }
+        }
+        prevEndReqIdsRef.current = nextReqIds;
+
+        // Auto-open Payment Settlement Modal ONLY when no payment modal is already open
+        if (autoOpenEndedTableId && !tvModeRef.current && !settleModalRef.current) {
+          const endedTbl = json.tables.find(
+            (t) => t.id === autoOpenEndedTableId && t.status === "awaiting_payment"
+          );
+          if (endedTbl) {
+            setSelectedQrMethod(pickDefaultQrMethod(json.config));
+            setSettleModal({ table: endedTbl, settledMethod: null });
+          }
+        }
+      } finally {
+        setLoading(false);
+      }
+    },
+    [closeAllOverlays, pickDefaultQrMethod, pushToast]
+  );
+
+  // Authoritative RTT-compensated server clock sync (on load + every 60s).
+  useEffect(() => {
+    return startClockSync();
+  }, []);
+
+  // Merge live Firestore session docs directly into React state (ZERO redundant /api/dashboard/overview re-reads)
+  const mergeFirestoreSessions = useCallback(
+    (docs: Array<Record<string, unknown>>) => {
+      const current = dataRef.current;
+      if (!current) return;
+
+      const byTableOpen = new Map<string, Record<string, unknown>>();
+      const todayKey = getNepalDateKey();
+      const paidToday: Array<Record<string, unknown>> = [];
+
+      for (const d of docs) {
+        const st = String(d.status || "");
+        const tableId = String(d.tableId || "");
+        if ((st === "active" || st === "awaiting_payment") && tableId) {
+          const existing = byTableOpen.get(tableId);
+          const dStarted = typeof d.startedAtMs === "number" ? d.startedAtMs : Date.parse(String(d.startedAt || "")) || 0;
+          const eStarted = existing
+            ? typeof existing.startedAtMs === "number"
+              ? existing.startedAtMs
+              : Date.parse(String(existing.startedAt || "")) || 0
+            : -1;
+          if (!existing || dStarted >= eStarted) {
+            byTableOpen.set(tableId, d);
+          }
+        } else if (st === "paid" && d.paidAt) {
+          if (getNepalDateKey(String(d.paidAt)) === todayKey) {
+            paidToday.push(d);
+          }
+        }
+      }
+
+      const newlyEndedTables: LiveTableCardData[] = [];
+      const tableById = new Map(current.tables.map((t) => [t.id, t]));
+
+      const nextTables: LiveTableCardData[] = current.tables.map((t) => {
+        if (inFlightTableIdsRef.current.has(t.id)) return t;
+
+        const doc = byTableOpen.get(t.id);
+        if (!doc) {
+          if (t.status === "available" && t.activeSession === null) return t;
+          return { ...t, status: "available" as const, activeSession: null };
+        }
+
+        const nextStatus = doc.status === "awaiting_payment" ? ("awaiting_payment" as const) : ("active" as const);
+        const startedAt = String(doc.startedAt || new Date().toISOString());
+        const startedAtMs =
+          typeof doc.startedAtMs === "number" && Number.isFinite(doc.startedAtMs)
+            ? doc.startedAtMs
+            : new Date(startedAt).getTime();
+        const ratePerMinutePaisa =
+          typeof doc.ratePerMinutePaisa === "number" ? doc.ratePerMinutePaisa : t.effectiveRatePerMinutePaisa;
+        const durationSeconds =
+          typeof doc.durationSeconds === "number"
+            ? doc.durationSeconds
+            : Math.max(0, Math.floor((getSyncedNow() - startedAtMs) / 1000));
+        const finalAmountPaisa =
+          typeof doc.finalAmountPaisa === "number"
+            ? doc.finalAmountPaisa
+            : calculatePayAsYouGoBill({ ratePerMinutePaisa }, durationSeconds).totalPaisa;
+        const endRequestedAt =
+          doc.endRequestedAt === null || doc.endRequestedAt === undefined ? null : String(doc.endRequestedAt);
+        const endedAt = doc.endedAt ? String(doc.endedAt) : null;
+        const playerCount = typeof doc.playerCount === "number" ? doc.playerCount : 2;
+        const id = String(doc.id || "");
+
+        if (
+          t.status === nextStatus &&
+          t.activeSession &&
+          t.activeSession.id === id &&
+          t.activeSession.status === nextStatus &&
+          t.activeSession.playerCount === playerCount &&
+          t.activeSession.startedAtMs === startedAtMs &&
+          t.activeSession.endRequestedAt === endRequestedAt &&
+          t.activeSession.endedAt === endedAt &&
+          t.activeSession.durationSeconds === durationSeconds &&
+          t.activeSession.currentAmountPaisa === finalAmountPaisa
+        ) {
+          return t;
+        }
+
+        const updated: LiveTableCardData = {
+          ...t,
+          status: nextStatus,
+          activeSession: {
+            id,
+            status: nextStatus,
+            playerCount,
+            ratePerMinutePaisa,
+            startedAt,
+            startedAtMs,
+            endRequestedAt,
+            endedAt,
+            durationSeconds,
+            currentAmountPaisa: finalAmountPaisa,
+            rawAmountPaisa:
+              typeof doc.rawAmountPaisa === "number" ? doc.rawAmountPaisa : finalAmountPaisa,
+          },
+        };
+
+        if (t.status !== "awaiting_payment" && nextStatus === "awaiting_payment") {
+          newlyEndedTables.push(updated);
+        }
+        return updated;
+      });
+
+      let todayCashPaisa = 0;
+      let todayEsewaPaisa = 0;
+      let todayKhaltiPaisa = 0;
+      let todayBankQrPaisa = 0;
+      let todayQrPaisa = 0;
+
+      paidToday.sort((a, b) => String(b.paidAt || "").localeCompare(String(a.paidAt || "")));
+
+      const recentSettled: SettledBillRecord[] = paidToday.slice(0, 30).map((d) => {
+        const amt = typeof d.finalAmountPaisa === "number" ? d.finalAmountPaisa : 0;
+        const method = String(d.paymentMethod || "cash") as SettlementMethod;
+        if (method === "cash") {
+          todayCashPaisa += amt;
+        } else {
+          todayQrPaisa += amt;
+          if (method === "esewa") todayEsewaPaisa += amt;
+          else if (method === "khalti") todayKhaltiPaisa += amt;
+          else todayBankQrPaisa += amt;
+        }
+        const tableId = String(d.tableId || "");
+        const matchedTable = tableById.get(tableId);
+        return {
+          id: String(d.id || ""),
+          tableId,
+          tableName: matchedTable?.name || "Table",
+          tableNumber: matchedTable?.tableNumber ?? 0,
+          playerCount: typeof d.playerCount === "number" ? d.playerCount : 2,
+          startedAt: String(d.startedAt || ""),
+          endedAt: String(d.endedAt || d.paidAt || ""),
+          durationSeconds: typeof d.durationSeconds === "number" ? d.durationSeconds : 0,
+          finalAmountPaisa: amt,
+          paymentMethod: method,
+          paidAt: String(d.paidAt || ""),
+          settledByName: d.settledByName ? String(d.settledByName) : null,
+        };
+      });
+
+      const nextSnap = recomputeSnapshotDerived(
+        {
+          ...current,
+          stats: {
+            ...current.stats,
+            todayCashPaisa,
+            todayQrPaisa,
+            todayEsewaPaisa,
+            todayKhaltiPaisa,
+            todayBankQrPaisa,
+            todayTotalPaisa: todayCashPaisa + todayQrPaisa,
+            todaySettledCount: paidToday.length,
+          },
+          recentSettled,
+        },
+        nextTables
+      );
+
+      const nextReqIds = new Set(nextSnap.endGameRequests.map((t) => t.id));
+      for (const t of nextSnap.endGameRequests) {
+        if (!prevEndReqIdsRef.current.has(t.id)) {
+          if (soundOnRef.current) playSubtleChime(true);
+          pushToast(`${t.name} — Player requested End Game! Confirm on table card.`, "rose");
+        }
+      }
+      prevEndReqIdsRef.current = nextReqIds;
+
+      setData(nextSnap);
+
+      // NOTE: Never close an open modal here! Only open checkout if no modal is currently open.
+      if (newlyEndedTables.length > 0 && !tvModeRef.current && !settleModalRef.current) {
+        setSelectedQrMethod(pickDefaultQrMethod(current.config));
+        setSettleModal({ table: newlyEndedTables[0], settledMethod: null });
+      }
+    },
+    [pickDefaultQrMethod, pushToast]
+  );
+
+  // Refs for stable single-subscription effect
+  const loadOverviewRef = useRef(loadOverview);
+  loadOverviewRef.current = loadOverview;
+  const mergeSessionsRef = useRef(mergeFirestoreSessions);
+  mergeSessionsRef.current = mergeFirestoreSessions;
+  const pushToastRef = useRef(pushToast);
+  pushToastRef.current = pushToast;
+  const closeAllOverlaysRef = useRef(closeAllOverlays);
+  closeAllOverlaysRef.current = closeAllOverlays;
+
+  // Subscribes STRICTLY ONCE per clubId — never unsubscribes/resubscribes on UI state changes!
+  useEffect(() => {
+    const clubId = account.clubId;
+    void loadOverviewRef.current();
+
+    const firestoreActive = Boolean(clubId && isFirebaseConfigured());
+    let unsubTables: (() => void) | null = null;
+    let unsubSessions: (() => void) | null = null;
+    let configRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+    if (firestoreActive && clubId) {
+      let firstTables = true;
+      let firstSessions = true;
+
+      unsubTables = subscribeClubTables(clubId, (tableDocs) => {
+        setRealtimeLive(true);
+        if (firstTables) {
+          firstTables = false;
+          return;
+        }
+        const curr = dataRef.current;
+        if (!curr) return;
+        const visibleDocs = tableDocs.filter((d) => d.isVisible !== false);
+        const structureChanged =
+          visibleDocs.length !== curr.tables.length ||
+          visibleDocs.some((d) => {
+            const existing = curr.tables.find((t) => t.id === String(d.id || ""));
+            return (
+              !existing ||
+              (typeof d.name === "string" && d.name !== existing.name) ||
+              (typeof d.customRatePerMinutePaisa === "number" &&
+                d.customRatePerMinutePaisa !== existing.customRatePerMinutePaisa)
+            );
+          });
+        if (structureChanged) {
+          if (configRefreshTimer) clearTimeout(configRefreshTimer);
+          configRefreshTimer = setTimeout(() => void loadOverviewRef.current(), 120);
+        }
+      });
+
+      unsubSessions = subscribeClubSessions(clubId, (sessionDocs) => {
+        setRealtimeLive(true);
+        if (firstSessions) {
+          firstSessions = false;
+          return;
+        }
+        mergeSessionsRef.current(sessionDocs);
+      });
+    }
+
+    const es = new EventSource("/api/dashboard/stream");
+    es.addEventListener("connected", () => setRealtimeLive(true));
+    es.addEventListener("account_locked", () => {
+      es.close();
+      closeAllOverlaysRef.current();
+      onForceLockoutRef.current();
+    });
+    es.addEventListener("update", (evt) => {
+      try {
+        const parsed = JSON.parse((evt as MessageEvent).data) as {
+          type: string;
+          tableId?: string;
+          message?: string;
+        };
+        if (parsed.type === "table_started") {
+          if (soundOnRef.current) playSubtleChime();
+          pushToastRef.current(parsed.message || "A table just started!", "emerald");
+          if (!firestoreActive) void loadOverviewRef.current();
+          return;
+        } else if (parsed.type === "end_game_requested") {
+          if (!firestoreActive) void loadOverviewRef.current();
+          return;
+        } else if (parsed.type === "end_game_dismissed") {
+          pushToastRef.current(parsed.message || "End Game request dismissed.", "amber");
+          if (!firestoreActive) void loadOverviewRef.current();
+          return;
+        } else if (parsed.type === "table_ended") {
+          if (soundOnRef.current) playSubtleChime();
+          pushToastRef.current(parsed.message || "Game ended — Ready for checkout!", "amber");
+          if (!firestoreActive) void loadOverviewRef.current(parsed.tableId);
+          return;
+        } else if (parsed.type === "payment_settled") {
+          pushToastRef.current(parsed.message || "Payment confirmed!", "emerald");
+          if (!firestoreActive) void loadOverviewRef.current();
+          return;
+        }
+      } catch {
+        // ignore parse error
+      }
+      if (!firestoreActive) void loadOverviewRef.current();
+    });
+    es.onerror = () => {
+      if (!firestoreActive) setRealtimeLive(false);
+    };
+
+    const fallbackPollId = firestoreActive ? null : setInterval(() => void loadOverviewRef.current(), 15_000);
+
+    return () => {
+      if (configRefreshTimer) clearTimeout(configRefreshTimer);
+      if (fallbackPollId) clearInterval(fallbackPollId);
+      unsubTables?.();
+      unsubSessions?.();
+      es.close();
+    };
+  }, [account.clubId]);
+
+  /**
+   * OPTIMISTIC START TABLE (~16ms instant visual response; rolls back only on server error)
+   */
+  const handleStartFromManager = useCallback(
+    async (table: LiveTableCardData) => {
+      const prev = dataRef.current;
+      if (!prev) return;
+
+      const optimisticStartedAtMs = Math.round(getSyncedNow());
+      const optimisticIso = new Date(optimisticStartedAtMs).toISOString();
+      const tempSessionId = `opt_${table.id}_${optimisticStartedAtMs}`;
+
+      const nextTables = prev.tables.map((t) =>
+        t.id === table.id
+          ? {
+              ...t,
+              status: "active" as const,
+              activeSession: {
+                id: tempSessionId,
+                status: "active" as const,
+                playerCount: 2,
+                ratePerMinutePaisa: t.effectiveRatePerMinutePaisa,
+                startedAt: optimisticIso,
+                startedAtMs: optimisticStartedAtMs,
+                endRequestedAt: null,
+                endedAt: null,
+                durationSeconds: 0,
+                currentAmountPaisa: t.effectiveRatePerMinutePaisa,
+                rawAmountPaisa: t.effectiveRatePerMinutePaisa,
+              },
+            }
+          : t
+      );
+
+      inFlightTableIdsRef.current.add(table.id);
+      setData(recomputeSnapshotDerived(prev, nextTables));
+      setPendingSyncCount((c) => c + 1);
+
+      try {
+        const res = await fetch("/api/sessions/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ tableId: table.id, playerCount: 2 }),
+        });
+        const json = await res.json();
+        if (!res.ok) {
+          setData(prev);
+          pushToast(json.error || "Could not start table", "rose");
+          return;
+        }
+        setData((curr) => {
+          if (!curr) return curr;
+          const reconciled = curr.tables.map((t) =>
+            t.id === table.id && t.activeSession
+              ? {
+                  ...t,
+                  activeSession: {
+                    ...t.activeSession,
+                    id: json.session.id,
+                    startedAt: json.session.startedAt,
+                    startedAtMs: json.session.startedAtMs ?? new Date(json.session.startedAt).getTime(),
+                  },
+                }
+              : t
+          );
+          return recomputeSnapshotDerived(curr, reconciled);
+        });
+      } catch {
+        setData(prev);
+        pushToast("Network error starting table", "rose");
+      } finally {
+        inFlightTableIdsRef.current.delete(table.id);
+        setPendingSyncCount((c) => Math.max(0, c - 1));
+      }
+    },
+    [pushToast]
+  );
+
+  /**
+   * OPTIMISTIC STOP TABLE / APPROVE END GAME (~16ms instant freeze & checkout modal)
+   */
+  const handleApproveEndGame = useCallback(
+    async (table: LiveTableCardData) => {
+      const prev = dataRef.current;
+      if (!prev || !table.activeSession) return;
+
+      const sessionId = table.activeSession.id;
+      const nowMs = Math.round(getSyncedNow());
+      const elapsedSec = Math.max(0, Math.floor((nowMs - table.activeSession.startedAtMs) / 1000));
+      const optimisticBill = calculatePayAsYouGoBill(
+        { ratePerMinutePaisa: table.activeSession.ratePerMinutePaisa },
+        elapsedSec
+      );
+
+      const updatedTable: LiveTableCardData = {
+        ...table,
+        status: "awaiting_payment",
+        activeSession: {
+          ...table.activeSession,
+          status: "awaiting_payment",
+          endRequestedAt: null,
+          endedAt: new Date(nowMs).toISOString(),
+          durationSeconds: elapsedSec,
+          currentAmountPaisa: optimisticBill.totalPaisa,
+          rawAmountPaisa: optimisticBill.rawChargePaisa,
+        },
+      };
+
+      const nextTables = prev.tables.map((t) => (t.id === table.id ? updatedTable : t));
+      inFlightTableIdsRef.current.add(table.id);
+      setEndTarget(null);
+      setData(recomputeSnapshotDerived(prev, nextTables));
+      if (!tvModeRef.current) {
+        openSettleForTable(updatedTable);
+      }
+      setPendingSyncCount((c) => c + 1);
+
+      try {
+        const res = await fetch(`/api/sessions/${sessionId}/end`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "approve" }),
+        });
+        const json = await res.json();
+        if (!res.ok) {
+          setData(prev);
+          setSettleModal(null);
+          pushToast(json.error || "Could not approve end game", "rose");
+          return;
+        }
+        if (json.session) {
+          const exactDuration = json.session.durationSeconds ?? elapsedSec;
+          const exactAmount = json.session.finalAmountPaisa ?? optimisticBill.totalPaisa;
+          setData((curr) => {
+            if (!curr) return curr;
+            const reconciled = curr.tables.map((t) =>
+              t.id === table.id && t.activeSession
+                ? {
+                    ...t,
+                    status: "awaiting_payment" as const,
+                    activeSession: {
+                      ...t.activeSession,
+                      status: "awaiting_payment" as const,
+                      endRequestedAt: null,
+                      endedAt: json.session.endedAt,
+                      durationSeconds: exactDuration,
+                      currentAmountPaisa: exactAmount,
+                    },
+                  }
+                : t
+            );
+            return recomputeSnapshotDerived(curr, reconciled);
+          });
+          // Update displayed amount in-place WITHOUT closing or flickering the modal
+          setSettleModal((curr) =>
+            curr && curr.table.id === table.id && curr.table.activeSession
+              ? {
+                  ...curr,
+                  table: {
+                    ...curr.table,
+                    activeSession: {
+                      ...curr.table.activeSession,
+                      durationSeconds: exactDuration,
+                      currentAmountPaisa: exactAmount,
+                    },
+                  },
+                }
+              : curr
+          );
+        }
+      } catch {
+        setData(prev);
+        setSettleModal(null);
+        pushToast("Network error ending game", "rose");
+      } finally {
+        inFlightTableIdsRef.current.delete(table.id);
+        setPendingSyncCount((c) => Math.max(0, c - 1));
+      }
+    },
+    [openSettleForTable, pushToast]
+  );
+
+  /**
+   * OPTIMISTIC DISMISS END-GAME REQUEST (~16ms)
+   */
+  const handleDismissEndRequest = useCallback(
+    async (table: LiveTableCardData) => {
+      const prev = dataRef.current;
+      if (!prev || !table.activeSession) return;
+
+      const sessionId = table.activeSession.id;
+      const nextTables = prev.tables.map((t) =>
+        t.id === table.id && t.activeSession
+          ? {
+              ...t,
+              activeSession: {
+                ...t.activeSession,
+                endRequestedAt: null,
+              },
+            }
+          : t
+      );
+
+      inFlightTableIdsRef.current.add(table.id);
+      setData(recomputeSnapshotDerived(prev, nextTables));
+      setPendingSyncCount((c) => c + 1);
+
+      try {
+        const res = await fetch(`/api/sessions/${sessionId}/end`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "reject" }),
+        });
+        const json = await res.json();
+        if (!res.ok) {
+          setData(prev);
+          pushToast(json.error || "Could not dismiss end game request", "rose");
+        }
+      } catch {
+        setData(prev);
+        pushToast("Network error dismissing request", "rose");
+      } finally {
+        inFlightTableIdsRef.current.delete(table.id);
+        setPendingSyncCount((c) => Math.max(0, c - 1));
+      }
+    },
+    [pushToast]
+  );
+
+  /**
+   * OPTIMISTIC CONFIRM PAYMENT / MARK PAID (~16ms instant reset to Available;
+   * modal transitions smoothly to "Payment Confirmed" and waits for manual × / Done close)
+   */
+  const handleSettle = useCallback(
+    async (method: SettlementMethod) => {
+      const prev = dataRef.current;
+      const modalSnap = settleModalRef.current;
+      const target = modalSnap?.table;
+      if (!prev || !target?.activeSession || modalSnap?.settledMethod) return;
+
+      const sessionId = target.activeSession.id;
+      const amountPaisa = target.activeSession.currentAmountPaisa;
+      const isCash = method === "cash";
+      const paidAtIso = new Date(getSyncedNow()).toISOString();
+
+      const nextTables = prev.tables.map((t) =>
+        t.id === target.id
+          ? {
+              ...t,
+              status: "available" as const,
+              activeSession: null,
+            }
+          : t
+      );
+
+      const optimisticSettledRecord: SettledBillRecord = {
+        id: sessionId,
+        tableId: target.id,
+        tableName: target.name,
+        tableNumber: target.tableNumber,
+        playerCount: target.activeSession.playerCount,
+        startedAt: target.activeSession.startedAt,
+        endedAt: target.activeSession.endedAt || paidAtIso,
+        durationSeconds: target.activeSession.durationSeconds,
+        finalAmountPaisa: amountPaisa,
+        paymentMethod: method,
+        paidAt: paidAtIso,
+        settledByName: account.fullName || account.email || "Manager",
+      };
+
+      const optimisticSnap = recomputeSnapshotDerived(prev, nextTables);
+      optimisticSnap.stats = {
+        ...optimisticSnap.stats,
+        todayTotalPaisa: optimisticSnap.stats.todayTotalPaisa + amountPaisa,
+        todaySettledCount: optimisticSnap.stats.todaySettledCount + 1,
+        todayCashPaisa: optimisticSnap.stats.todayCashPaisa + (isCash ? amountPaisa : 0),
+        todayQrPaisa: optimisticSnap.stats.todayQrPaisa + (isCash ? 0 : amountPaisa),
+        todayEsewaPaisa: optimisticSnap.stats.todayEsewaPaisa + (method === "esewa" ? amountPaisa : 0),
+        todayKhaltiPaisa: optimisticSnap.stats.todayKhaltiPaisa + (method === "khalti" ? amountPaisa : 0),
+        todayBankQrPaisa:
+          optimisticSnap.stats.todayBankQrPaisa + (method === "bank_qr" || method === "qr" ? amountPaisa : 0),
+      };
+      optimisticSnap.recentSettled = [optimisticSettledRecord, ...prev.recentSettled].slice(0, 30);
+
+      inFlightTableIdsRef.current.add(target.id);
+      setData(optimisticSnap);
+      setSettleModal({ table: target, settledMethod: method });
+      setPendingSyncCount((c) => c + 1);
+
+      try {
+        const res = await fetch(`/api/sessions/${sessionId}/settle`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ method }),
+        });
+        const json = await res.json();
+        if (!res.ok) {
+          setData(prev);
+          setSettleModal({ table: target, settledMethod: null });
+          pushToast(json.error || "Could not confirm payment", "rose");
+          return;
+        }
+        if (!isFirebaseConfigured()) {
+          void loadOverview();
+        }
+      } catch {
+        setData(prev);
+        setSettleModal({ table: target, settledMethod: null });
+        pushToast("Network error settling payment", "rose");
+      } finally {
+        inFlightTableIdsRef.current.delete(target.id);
+        setPendingSyncCount((c) => Math.max(0, c - 1));
+      }
+    },
+    [account.email, account.fullName, loadOverview, pushToast]
+  );
+
+  /**
+   * OPTIMISTIC PLAYER COUNT ADJUSTMENT (~16ms)
+   */
+  const handleAdjustPlayers = useCallback(
+    async (table: LiveTableCardData, delta: number) => {
+      const prev = dataRef.current;
+      if (!prev || !table.activeSession) return;
+      const next = Math.min(20, Math.max(1, table.activeSession.playerCount + delta));
+      if (next === table.activeSession.playerCount) return;
+
+      const sessionId = table.activeSession.id;
+      const nextTables = prev.tables.map((t) =>
+        t.id === table.id && t.activeSession
+          ? { ...t, activeSession: { ...t.activeSession, playerCount: next } }
+          : t
+      );
+      inFlightTableIdsRef.current.add(table.id);
+      setData(recomputeSnapshotDerived(prev, nextTables));
+
+      try {
+        const res = await fetch(`/api/sessions/${sessionId}/players`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ playerCount: next }),
+        });
+        if (!res.ok) {
+          setData(prev);
+          pushToast("Could not update player count", "rose");
+        }
+      } catch {
+        setData(prev);
+        pushToast("Network error updating players", "rose");
+      } finally {
+        inFlightTableIdsRef.current.delete(table.id);
+      }
+    },
+    [pushToast]
+  );
+
+  const showTableQr = useCallback(async (table: LiveTableCardData) => {
+    if (table.customQrImage) {
+      setQrModalTable({ table, imgUrl: table.customQrImage });
+      return;
+    }
+    const dataUrl = await QRCode.toDataURL(table.qrFullUrl, { width: 360, margin: 2 });
+    setQrModalTable({ table, imgUrl: dataUrl });
+  }, []);
+
+  const handleOpenEndModal = useCallback((table: LiveTableCardData) => {
+    setEndTarget(table);
+  }, []);
+
+  const handleOpenVault = useCallback((tab: VaultTab = "pricing") => {
+    setVaultInitialTab(tab);
+    setVaultOpen(true);
+  }, []);
+
+  const handleOpenVaultPaymentTab = useCallback(() => {
+    setQuickQrMethod(null);
+    setSettleModal(null);
+    setVaultInitialTab("payment");
+    setVaultOpen(true);
+  }, []);
+
+  const handleCloseVault = useCallback(() => {
+    setVaultOpen(false);
+  }, []);
+
+  const handleVaultChanged = useCallback(() => {
+    void loadOverview();
+  }, [loadOverview]);
+
+  // Immediately patch uploaded/removed Payment QR in ManagerBoard state (~16ms, zero re-fetch)
+  const handleVaultQrPatch = useCallback(
+    (slotKey: "esewaQrImage" | "khaltiQrImage" | "bankQrImage", value: string | null) => {
+      setData((curr) =>
+        curr
+          ? {
+              ...curr,
+              config: {
+                ...curr.config,
+                [slotKey]: value,
+              },
+            }
+          : curr
+      );
+    },
+    []
+  );
+
+  const handleSignOut = useCallback(async () => {
+    await fetch("/api/accounts/logout", { method: "POST" });
+    onLockedRef.current();
+  }, []);
+
+  const selectedModeMeta = useMemo(
+    () => PAYMENT_QR_MODES.find((m) => m.method === selectedQrMethod) || PAYMENT_QR_MODES[0],
+    [selectedQrMethod]
+  );
+
+  if (loading || !data) {
+    return (
+      <div className="min-h-screen flex items-center justify-center">
+        <div className="h-10 w-10 rounded-full border-2 border-emerald-500 border-t-transparent animate-spin" />
+      </div>
+    );
+  }
+
+  const selectedQrHasImage = Boolean(data.config[selectedModeMeta.configKey]);
+
+  const trialStatusText =
+    account.subscriptionTier === "trial"
+      ? account.hoursRemaining <= 1
+        ? "Free Trial — < 1 hour left"
+        : `Free Trial — ${account.hoursRemaining} hours left`
+      : account.subscriptionExpiresAt
+      ? `Paid Plan — ${account.daysRemaining} ${account.daysRemaining === 1 ? "day" : "days"} left`
+      : null;
+
+  return (
+    <div className="min-h-screen flex flex-col">
+      {/* Real-time Notification Toast Stack */}
+      <div className="fixed top-20 right-4 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none">
+        {toasts.map((t) => (
+          <div
+            key={t.id}
+            className={`pointer-events-auto flex items-center gap-2.5 rounded-2xl border px-4 py-3 text-sm font-semibold shadow-lg ${
+              t.tone === "emerald"
+                ? "border-emerald-500/50 bg-slate-900 text-emerald-300"
+                : t.tone === "amber"
+                ? "border-amber-500/50 bg-slate-900 text-amber-300"
+                : "border-rose-500/50 bg-slate-900 text-rose-300"
+            }`}
+          >
+            <Bell className="h-4 w-4 shrink-0" />
+            <span>{t.text}</span>
+          </div>
+        ))}
+      </div>
+
+      {/* Top Header */}
+      <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-slate-950/95">
+        <div className="mx-auto flex min-h-16 max-w-7xl flex-wrap items-center justify-between gap-2 px-4 py-2 sm:px-6 lg:px-8">
+          <div className="flex items-center gap-3 min-w-0">
+            <BrandLogo href="/" subtitle={data.config.clubName} />
+            <span
+              className={`hidden sm:inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium ${
+                pendingSyncCount > 0
+                  ? "bg-sky-500/15 text-sky-300 border border-sky-500/30"
+                  : realtimeLive
+                  ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                  : "bg-slate-800 text-slate-400 border border-slate-700"
+              }`}
+            >
+              <Radio className={`h-3 w-3 ${realtimeLive || pendingSyncCount > 0 ? "animate-pulse" : ""}`} />
+              {pendingSyncCount > 0 ? "Syncing..." : realtimeLive ? "Live Sync" : "Connected"}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* 3-Mode Theme Switcher (Dark / Gray / Light) */}
+            <ThemeSwitcher compact />
+
+            <Button
+              size="icon"
+              variant="ghost"
+              onClick={() => setSoundOn((v) => !v)}
+              title={soundOn ? "Mute notification chime" : "Enable notification chime"}
+              aria-label="Toggle notification chime"
+            >
+              {soundOn ? (
+                <Volume2 className="h-4 w-4 text-emerald-400" />
+              ) : (
+                <VolumeX className="h-4 w-4 text-slate-500" />
+              )}
+            </Button>
+
+            <Button
+              size="sm"
+              variant={tvMode ? "default" : "ghost"}
+              onClick={() => setTvMode((v) => !v)}
+              className="hidden md:inline-flex"
+              title="Toggle large TV / Mirror view"
+            >
+              <Monitor className="h-4 w-4" />
+              {tvMode ? "Exit TV" : "TV"}
+            </Button>
+
+            {!tvMode && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => setHistoryOpen(true)}
+                className="hidden sm:inline-flex"
+              >
+                <History className="h-4 w-4" /> Settled ({data.stats.todaySettledCount})
+              </Button>
+            )}
+
+            {/* Always-accessible Change Password button */}
+            {!tvMode && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => setChangePwOpen(true)}
+                title="Change account password"
+              >
+                <KeyRound className="h-4 w-4 text-slate-300" />
+                <span className="hidden lg:inline">Password</span>
+              </Button>
+            )}
+
+            {/* Top-Right Manager's Vault Button (No PIN required) */}
+            <Button
+              size="sm"
+              variant="secondary"
+              className="border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20"
+              onClick={() => handleOpenVault("pricing")}
+            >
+              <Vault className="h-4 w-4" />
+              <span>Manager&apos;s Vault</span>
+            </Button>
+
+            <Button
+              size="icon"
+              variant="ghost"
+              onClick={handleSignOut}
+              title={`Sign out (${account.email || account.fullName})`}
+              aria-label="Sign out"
+            >
+              <LogOut className="h-4 w-4 text-slate-400" />
+            </Button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <main className="flex-1 mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+        {/* Subtle Staff Identity, Quick Payment QR Triggers & Trial/Paid Status Strip */}
+        {!tvMode && (
+          <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="rounded-md bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 font-semibold text-emerald-300 capitalize">
+                {account.role}
+              </span>
+              <span className="text-slate-300 font-medium">{data.config.clubName}</span>
+              {data.config.clubName === "My Snooker Club" && (
+                <button
+                  type="button"
+                  onClick={() => handleOpenVault("pricing")}
+                  className="text-emerald-400 hover:underline font-medium"
+                >
+                  (Set club name in Vault)
+                </button>
+              )}
+              {account.email && <span className="text-slate-500 hidden sm:inline">• {account.email}</span>}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {/* Instant Payment QR Pop-Up Buttons (eSewa QR, Khalti QR, Bank QR) */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {PAYMENT_QR_MODES.map((m) => {
+                  const Icon = m.icon;
+                  const uploaded = Boolean(data.config[m.configKey]);
+                  return (
+                    <button
+                      key={m.method}
+                      type="button"
+                      onClick={() => setQuickQrMethod(m.method)}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors ${
+                        quickQrMethod === m.method
+                          ? m.activeClass
+                          : uploaded
+                          ? m.idleClass
+                          : "border-slate-800 bg-slate-900/80 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                      }`}
+                      title={`Display ${m.label}`}
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                      {m.shortLabel}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {trialStatusText && (
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-semibold ${
+                    account.subscriptionTier === "trial"
+                      ? "border-amber-500/35 bg-amber-500/10 text-amber-300"
+                      : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                  }`}
+                >
+                  <Clock className="h-3 w-3" />
+                  {trialStatusText}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Compact Summary Strip */}
+        {!tvMode && (
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <Card className="p-4">
+              <div className="text-xs text-slate-400">Live Tables</div>
+              <div className="mt-1 flex items-baseline gap-2">
+                <span className="text-2xl font-bold text-white tabular-nums">{data.stats.activeTables}</span>
+                <span className="text-xs text-slate-400">
+                  active • {data.stats.availableTables} free / {data.stats.totalTables} total
+                </span>
+              </div>
+            </Card>
+
+            <Card className={`p-4 ${data.stats.queuedTables > 0 ? "border-amber-500/50 bg-amber-500/5" : ""}`}>
+              <div className="text-xs text-slate-400">Awaiting Payment (Queued)</div>
+              <div className="mt-1 flex items-baseline gap-2">
+                <span className="text-2xl font-bold text-amber-300 tabular-nums">
+                  {formatNpr(data.stats.queuedTotalPaisa)}
+                </span>
+                <span className="text-xs text-amber-200/80">
+                  {data.stats.queuedTables} {data.stats.queuedTables === 1 ? "table" : "tables"}
+                </span>
+              </div>
+            </Card>
+
+            <Card className="p-4">
+              <div className="text-xs text-slate-400">Today&apos;s Collected</div>
+              <div className="mt-1 text-2xl font-bold text-emerald-400 tabular-nums">
+                {formatNpr(data.stats.todayTotalPaisa)}
+              </div>
+              <div className="text-xs text-slate-500">
+                Cash {formatNpr(data.stats.todayCashPaisa)} • Digital/QR {formatNpr(data.stats.todayQrPaisa)}
+              </div>
+            </Card>
+
+            <Card className="p-4">
+              <div className="text-xs text-slate-400">Pay-As-You-Go Rate</div>
+              <div className="mt-1 flex items-baseline gap-2">
+                <span className="text-2xl font-bold text-white tabular-nums">
+                  {formatNpr(data.config.ratePerMinutePaisa)}
+                </span>
+                <span className="text-xs text-slate-400">
+                  / min ({formatNpr(data.config.hourlyRatePaisa)}/hr • No min fee)
+                </span>
+              </div>
+            </Card>
+          </div>
+        )}
+
+        {/* Prominent Anti-Fraud End-Game Approval Banner */}
+        {data.endGameRequests && data.endGameRequests.length > 0 && (
+          <div className="rounded-2xl border-2 border-rose-500/70 bg-rose-500/15 p-4 sm:p-5 space-y-3">
+            <div className="flex items-center gap-2 text-sm font-bold text-rose-200">
+              <AlertTriangle className="h-4 w-4 text-rose-400" />
+              End Game Requests ({data.endGameRequests.length}) — Timer stays running until Manager or Waiter confirms
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {data.endGameRequests.map((t) => (
+                <EndGameRequestRow
+                  key={t.id}
+                  table={t}
+                  onApprove={handleApproveEndGame}
+                  onDismiss={handleDismissEndRequest}
+                />
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Persistent Awaiting Payment Queue Banner */}
+        {data.queuedBills.length > 0 && (
+          <div className="rounded-2xl border border-amber-500/45 bg-amber-500/10 p-4 sm:p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-bold text-amber-300">
+                <Clock className="h-4 w-4" />
+                Payment Queue ({data.queuedBills.length}) — Manager or Waiter can settle via uploaded QR or Cash
+              </div>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {data.queuedBills.map((t) => (
+                <PaymentQueueRow key={t.id} table={t} onAcceptPay={openSettleForTable} />
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Clean Responsive Live Table Grid (Memoized cards + isolated live timer leaves) */}
+        <div
+          className={`grid gap-5 ${
+            tvMode
+              ? "grid-cols-1 sm:grid-cols-2 xl:grid-cols-3"
+              : "grid-cols-1 sm:grid-cols-2 lg:grid-cols-3"
+          }`}
+        >
+          {data.tables.map((t) => (
+            <TableCard
+              key={t.id}
+              table={t}
+              tvMode={tvMode}
+              onStart={handleStartFromManager}
+              onApproveEndGame={handleApproveEndGame}
+              onDismissEndRequest={handleDismissEndRequest}
+              onOpenEndModal={handleOpenEndModal}
+              onOpenSettleModal={openSettleForTable}
+              onShowQr={showTableQr}
+              onAdjustPlayers={handleAdjustPlayers}
+            />
+          ))}
+        </div>
+      </main>
+
+      {/* Manager's Vault Drawer (No PIN Lock Inside, Manual Close Only via ×) */}
+      <VaultDrawer
+        open={vaultOpen}
+        initialTab={vaultInitialTab}
+        initialConfig={data.config}
+        onClose={handleCloseVault}
+        onChanged={handleVaultChanged}
+        onQrPatch={handleVaultQrPatch}
+      />
+
+      {/* Standalone Quick Payment QR Pop-Up Modal (Manual Close Only via ×) */}
+      <Modal
+        open={Boolean(quickQrMethod)}
+        onClose={() => setQuickQrMethod(null)}
+        title="Club Payment QR"
+        description="Select a payment mode below to display your club's QR code. Stays open until you click ×."
+      >
+        {quickQrMethod && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-3 gap-2">
+              {PAYMENT_QR_MODES.map((m) => {
+                const Icon = m.icon;
+                const active = quickQrMethod === m.method;
+                return (
+                  <button
+                    key={m.method}
+                    type="button"
+                    onClick={() => setQuickQrMethod(m.method)}
+                    className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
+                      active ? m.activeClass : m.idleClass
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">{m.shortLabel}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <PaymentQrViewer
+              method={quickQrMethod}
+              config={data.config}
+              onOpenVaultPaymentTab={handleOpenVaultPaymentTab}
+            />
+          </div>
+        )}
+      </Modal>
+
+      {/* Always-Accessible Change Password Modal (Manual Close Only via ×) */}
+      <Modal
+        open={changePwOpen}
+        onClose={() => setChangePwOpen(false)}
+        title="Change Account Password"
+        description="Verify your current password and choose a new private password. Your session stays active."
+        className="max-w-md"
+      >
+        <ChangePasswordForm />
+      </Modal>
+
+      {/* Shared Manager & Waiter Payment Acceptance Modal (Manual Close Only via × — Zero Flickering) */}
+      <Modal
+        open={Boolean(settleModal)}
+        onClose={() => setSettleModal(null)}
+        title={settleModal ? `Accept Payment — ${settleModal.table.name}` : "Accept Payment"}
+        description="Switch payment QR modes freely below. Confirm only after receiving payment."
+      >
+        {settleModal?.table.activeSession && (
+          <div className="space-y-5">
+            {settleModal.settledMethod ? (
+              <div className="rounded-2xl border border-emerald-500/45 bg-emerald-500/15 p-6 text-center space-y-3">
+                <CheckCircle2 className="h-12 w-12 text-emerald-400 mx-auto" />
+                <div className="space-y-1">
+                  <h3 className="text-lg font-bold text-white">Payment Confirmed!</h3>
+                  <p className="text-xs text-emerald-200">
+                    {settleModal.table.name} settled{" "}
+                    <strong>{formatNpr(settleModal.table.activeSession.currentAmountPaisa)}</strong> via{" "}
+                    <strong>{formatPaymentMethodLabel(settleModal.settledMethod)}</strong> and reset to Available.
+                  </p>
+                </div>
+                <Button className="w-full" onClick={() => setSettleModal(null)}>
+                  Done
+                </Button>
+              </div>
+            ) : (
+              <>
+                <div className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-5 text-center space-y-1">
+                  <div className="text-xs uppercase tracking-wider text-amber-200/80">Final Amount Due</div>
+                  <div className="text-4xl font-bold text-amber-300 tabular-nums">
+                    {formatNpr(settleModal.table.activeSession.currentAmountPaisa)}
+                  </div>
+                  <div className="text-xs text-slate-300 pt-1">
+                    Total Time:{" "}
+                    <strong>{formatDurationReadable(settleModal.table.activeSession.durationSeconds)}</strong> •{" "}
+                    {settleModal.table.activeSession.playerCount} players
+                  </div>
+                </div>
+
+                {/* Payment Mode Selector: Clicking eSewa QR / Khalti QR / Bank QR immediately displays that QR (NEVER closes modal) */}
+                <div className="space-y-3">
+                  <div className="grid grid-cols-3 gap-2">
+                    {PAYMENT_QR_MODES.map((m) => {
+                      const Icon = m.icon;
+                      const active = selectedQrMethod === m.method;
+                      return (
+                        <button
+                          key={m.method}
+                          type="button"
+                          onClick={() => setSelectedQrMethod(m.method)}
+                          className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
+                            active ? m.activeClass : m.idleClass
+                          }`}
+                        >
+                          <Icon className="h-3.5 w-3.5 shrink-0" />
+                          <span className="truncate">{m.shortLabel}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <PaymentQrViewer
+                    method={selectedQrMethod}
+                    config={data.config}
+                    onOpenVaultPaymentTab={handleOpenVaultPaymentTab}
+                  />
+                </div>
+
+                {/* Explicit Payment Settlement Buttons */}
+                <div className="grid gap-2.5 sm:grid-cols-2">
+                  {selectedQrHasImage && (
+                    <Button
+                      size="lg"
+                      variant="secondary"
+                      className={`h-12 ${selectedModeMeta.confirmClass}`}
+                      onClick={() => handleSettle(selectedQrMethod)}
+                    >
+                      <CheckCircle2 className="h-4 w-4" />
+                      Mark Paid ({selectedModeMeta.shortLabel})
+                    </Button>
+                  )}
+
+                  <Button
+                    size="lg"
+                    className={`h-12 ${!selectedQrHasImage ? "sm:col-span-2" : ""}`}
+                    onClick={() => handleSettle("cash")}
+                  >
+                    <Banknote className="h-4 w-4" /> Paid via Cash
+                  </Button>
+                </div>
+
+                <div className="text-center text-[11px] text-slate-400 flex items-center justify-center gap-1.5">
+                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                  Confirming clears the queue &amp; resets {settleModal.table.name} to Available on all devices.
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </Modal>
+
+      {/* Staff Direct End Game Confirmation Modal (Manual Close Only via ×) */}
+      <Modal
+        open={Boolean(endTarget)}
+        onClose={() => setEndTarget(null)}
+        title={endTarget ? `End Game on ${endTarget.name}?` : "End Game"}
+        description="Freezes the timer, calculates the final bill, and opens Checkout on Manager, Waiter, and Player screens."
+      >
+        <div className="flex gap-2.5 pt-2">
+          <Button variant="secondary" className="flex-1" onClick={() => setEndTarget(null)}>
+            Keep Ticking
+          </Button>
+          <Button
+            variant="destructive"
+            className="flex-1"
+            onClick={() => endTarget && handleApproveEndGame(endTarget)}
+          >
+            Approve End Game
+          </Button>
+        </div>
+      </Modal>
+
+      {/* Scannable Digital Table QR Modal (Manual Close Only via ×) */}
+      <Modal
+        open={Boolean(qrModalTable)}
+        onClose={() => setQrModalTable(null)}
+        title={qrModalTable ? `${qrModalTable.table.name} — Scannable QR` : "Table QR"}
+        description="Players scan this QR to start or sync with the live table timer and checkout screen."
+      >
+        {qrModalTable && (
+          <div className="space-y-4 text-center">
+            <div className="inline-flex flex-col items-center rounded-2xl bg-white p-5">
+              <span className="text-sm font-extrabold text-slate-900 mb-1">{qrModalTable.table.name}</span>
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={qrModalTable.imgUrl}
+                alt={`QR for ${qrModalTable.table.name}`}
+                className="h-60 w-60 object-contain"
+              />
+              <span className="text-[11px] font-semibold text-emerald-700 mt-1">SCAN TO START • CuePay</span>
+            </div>
+            <div className="font-mono text-xs text-emerald-400 break-all">{qrModalTable.table.qrFullUrl}</div>
+            <div className="grid grid-cols-2 gap-2">
+              <a
+                href={qrModalTable.imgUrl}
+                download={`cuepay-${qrModalTable.table.tableCode}-qr.png`}
+                className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-700 bg-slate-900 py-2.5 text-sm font-semibold text-slate-200 hover:bg-slate-800"
+              >
+                <Download className="h-4 w-4" /> Download PNG
+              </a>
+              <a
+                href={qrModalTable.table.qrFullUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-500/15 border border-emerald-500/35 py-2.5 text-sm font-semibold text-emerald-300 hover:bg-emerald-500/25"
+              >
+                <ExternalLink className="h-4 w-4" /> Open Screen
+              </a>
+            </div>
+            <div className="rounded-xl border border-slate-800 bg-slate-950/75 p-3 text-left text-[11px] space-y-1">
+              {data.baseUrl && (
+                <div className="flex flex-wrap items-center justify-between gap-1">
+                  <span className="text-slate-400">Active Base URL:</span>
+                  <a
+                    href={data.baseUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="font-mono text-emerald-300 underline underline-offset-2 hover:text-emerald-200 break-all"
+                  >
+                    {data.baseUrl}
+                  </a>
+                </div>
+              )}
+              <p className="text-slate-400 leading-relaxed">
+                Table QRs read dynamically from <code className="text-emerald-300">NEXT_PUBLIC_BASE_URL</code>.
+              </p>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Recent Settled Bills Modal (Manual Close Only via ×) */}
+      <Modal
+        open={historyOpen}
+        onClose={() => setHistoryOpen(false)}
+        title="Recent Settled Bills"
+        description={`Today: ${formatNpr(data.stats.todayTotalPaisa)} (Cash ${formatNpr(data.stats.todayCashPaisa)} • eSewa ${formatNpr(data.stats.todayEsewaPaisa)} • Khalti ${formatNpr(data.stats.todayKhaltiPaisa)} • Bank QR ${formatNpr(data.stats.todayBankQrPaisa)})`}
+      >
+        <div className="space-y-2.5 max-h-[60vh] overflow-y-auto">
+          {data.recentSettled.length === 0 ? (
+            <p className="py-8 text-center text-sm text-slate-400">No settled bills yet today.</p>
+          ) : (
+            data.recentSettled.map((b) => (
+              <div
+                key={b.id}
+                className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/70 p-3.5 text-sm"
+              >
+                <div>
+                  <div className="font-semibold text-white">{b.tableName}</div>
+                  <div className="text-xs text-slate-400">
+                    {formatDurationReadable(b.durationSeconds)} • {b.playerCount} players • {formatNepalTime(b.paidAt)}
+                  </div>
+                  {b.settledByName && (
+                    <div className="text-[11px] text-slate-500">Confirmed by: {b.settledByName}</div>
+                  )}
+                </div>
+                <div className="text-right">
+                  <div className="font-bold text-emerald-400 tabular-nums">{formatNpr(b.finalAmountPaisa)}</div>
+                  <div className="text-[11px] uppercase font-semibold text-slate-400">
+                    {formatPaymentMethodLabel(b.paymentMethod)}
+                  </div>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </Modal>
+    </div>
+  );
+}
