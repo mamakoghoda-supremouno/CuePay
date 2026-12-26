@@ -166,25 +166,32 @@ export const themeSchema = z.object({
   theme: z.enum(["dark", "gray", "light"]),
 });
 
+export const MAX_CLUB_TABLES = 50;
+
 export const tableConfigSchema = z.object({
   tableId: z.string().min(1),
-  name: z.string().trim().min(1).max(60).optional(),
+  name: z.string().trim().min(1, "Table name cannot be empty").max(60).optional(),
   customRatePerMinutePaisa: z.number().int().min(0).max(500_000).nullable().optional(),
-  ratePerMin: z.number().min(0).max(5_000).nullable().optional(),
-  ratePerHr: z.number().min(0).max(300_000).nullable().optional(),
+  ratePerMin: z.number().finite().min(0).max(5_000).nullable().optional(),
+  ratePerHr: z.number().finite().min(0).max(300_000).nullable().optional(),
   customQrImage: z.string().max(4_000_000).nullable().optional(),
 });
 
 export const tableBatchConfigSchema = z.union([
   tableConfigSchema,
   z.object({
-    tables: z.array(tableConfigSchema).min(1).max(30),
+    tables: z.array(tableConfigSchema).min(1).max(MAX_CLUB_TABLES),
   }),
 ]);
 
 export const vaultConfigSchema = z.object({
   clubName: z.string().trim().min(2, "Club name must be at least 2 characters").max(100).optional(),
-  activeTableCount: z.number().int().min(1).max(30).optional(),
+  activeTableCount: z
+    .number()
+    .int("Number of tables must be a whole number")
+    .min(1, "Number of tables must be at least 1")
+    .max(MAX_CLUB_TABLES, `Number of tables cannot exceed ${MAX_CLUB_TABLES}`)
+    .optional(),
   ratePerMinutePaisa: z.number().int().min(0).max(500_000).optional(),
   esewaQrImage: z.string().max(4_000_000).nullable().optional(),
   khaltiQrImage: z.string().max(4_000_000).nullable().optional(),
@@ -195,12 +202,12 @@ export const vaultConfigSchema = z.object({
     .array(
       z.object({
         tableId: z.string().min(1),
-        name: z.string().trim().min(1).max(60).optional(),
+        name: z.string().trim().min(1, "Table name cannot be empty").max(60).optional(),
         customRatePerMinutePaisa: z.number().int().min(0).max(500_000).nullable().optional(),
-        ratePerMin: z.number().min(0).max(5_000).nullable().optional(),
-        ratePerHr: z.number().min(0).max(300_000).nullable().optional(),
+        ratePerMin: z.number().finite().min(0).max(5_000).nullable().optional(),
+        ratePerHr: z.number().finite().min(0).max(300_000).nullable().optional(),
       })
     )
-    .max(30)
+    .max(MAX_CLUB_TABLES)
     .optional(),
 });

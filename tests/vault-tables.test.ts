@@ -12,6 +12,7 @@ import {
   updateVaultSettings,
 } from "@/lib/house-engine";
 import { rupeesToPaisa } from "@/lib/money";
+import { vaultConfigSchema } from "@/lib/validators";
 
 describe("CuePay Manager's Vault — Per-Table Custom Names & Rates", () => {
   beforeEach(() => {
@@ -222,5 +223,45 @@ describe("CuePay Manager's Vault — Per-Table Custom Names & Rates", () => {
       serverNow: t10,
     });
     expect(endedDefault.session.finalAmountPaisa).toBe(4000);
+  });
+
+  it("supports up to 50 tables, validates table count bounds (1-50), and preserves custom tables when scaling up", async () => {
+    const { clubId } = await createApprovedClub();
+
+    // Schema bounds: rejects 0, 51, fractional counts; accepts 1 and 50
+    expect(vaultConfigSchema.safeParse({ activeTableCount: 0 }).success).toBe(false);
+    expect(vaultConfigSchema.safeParse({ activeTableCount: 51 }).success).toBe(false);
+    expect(vaultConfigSchema.safeParse({ activeTableCount: 5.5 }).success).toBe(false);
+    expect(vaultConfigSchema.safeParse({ activeTableCount: 1 }).success).toBe(true);
+    expect(vaultConfigSchema.safeParse({ activeTableCount: 50 }).success).toBe(true);
+
+    // Customize Table 1 before scaling up 5 -> 12 -> 50
+    await updateTableConfig(clubId, {
+      tableId: "table-1",
+      name: "Super Table",
+      ratePerHr: 360,
+    });
+
+    await updateVaultSettings(clubId, {
+      activeTableCount: 12,
+      ratePerMinutePaisa: rupeesToPaisa(4),
+    });
+    const snap12 = await getDashboardSnapshot(clubId);
+    expect(snap12.tables).toHaveLength(12);
+    expect(snap12.tables[0].name).toBe("Super Table");
+    expect(snap12.tables[0].effectiveRatePerMinutePaisa).toBe(600);
+    expect(snap12.tables[11].name).toBe("Table 12");
+    expect(snap12.tables[11].effectiveRatePerMinutePaisa).toBe(400);
+
+    await updateVaultSettings(clubId, {
+      activeTableCount: 50,
+      ratePerMinutePaisa: rupeesToPaisa(4),
+    });
+    const snap50 = await getDashboardSnapshot(clubId);
+    expect(snap50.tables).toHaveLength(50);
+    expect(snap50.tables[0].name).toBe("Super Table");
+    expect(snap50.tables[0].effectiveRatePerMinutePaisa).toBe(600);
+    expect(snap50.tables[49].name).toBe("Table 50");
+    expect(snap50.tables[49].effectiveRatePerMinutePaisa).toBe(400);
   });
 });

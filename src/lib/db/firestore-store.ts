@@ -8,9 +8,10 @@ import {
   query,
   setDoc,
   where,
+  writeBatch,
   type Firestore,
 } from "firebase/firestore";
-import { getFirestoreDb, syncApprovedClubToFirestore, syncSessionToFirestore, syncTableToFirestore } from "@/lib/firebase";
+import { getFirestoreDb, syncApprovedClubToFirestore, syncSessionToFirestore } from "@/lib/firebase";
 import { perMinuteToHourlyPaisa } from "@/lib/billing";
 import { hashPassword } from "@/lib/crypto";
 import { PLATFORM_OWNER_EMAIL, PLATFORM_OWNER_NAME } from "@/lib/db/sqlite";
@@ -645,15 +646,62 @@ export const firestoreStore: DataStore = {
     return mapped;
   },
 
+  async batchUpdateTables(clubId, entries) {
+    if (entries.length === 0) return [];
+    const db = requireFirestore();
+    const batch = writeBatch(db);
+    const nowIso = new Date().toISOString();
+    const results: SnookerTable[] = [];
+
+    for (const { tableId, patch, knownTable } of entries) {
+      const ref = doc(db, "clubs", clubId, "tables", tableId);
+      let existing: Record<string, unknown>;
+      if (knownTable) {
+        existing = { ...knownTable };
+      } else {
+        const snap = await getDoc(ref);
+        if (!snap.exists()) {
+          throw new Error(`Table not found in your club: ${tableId}`);
+        }
+        existing = snap.data() as Record<string, unknown>;
+      }
+
+      const updates: Record<string, unknown> = { updatedAt: nowIso };
+      if (patch.name !== undefined) updates.name = patch.name;
+      if (patch.status !== undefined) updates.status = patch.status;
+      if (patch.isVisible !== undefined) updates.isVisible = patch.isVisible;
+      if (patch.customRatePerMinutePaisa !== undefined) {
+        updates.customRatePerMinutePaisa = patch.customRatePerMinutePaisa;
+        updates.ratePerMin =
+          patch.customRatePerMinutePaisa !== null
+            ? paisaToRupees(patch.customRatePerMinutePaisa)
+            : null;
+        updates.ratePerHr =
+          patch.customRatePerMinutePaisa !== null
+            ? paisaToRupees(perMinuteToHourlyPaisa(patch.customRatePerMinutePaisa))
+            : null;
+      }
+      if (patch.customQrImage !== undefined) updates.customQrImage = patch.customQrImage;
+
+      batch.set(ref, updates, { merge: true });
+      results.push(mapTableDoc({ id: tableId, ...existing, ...updates }));
+    }
+
+    await batch.commit();
+    return results;
+  },
+
   async syncClubTableCount(clubId: string, targetCount: number) {
     const db = requireFirestore();
-    const target = Math.min(30, Math.max(1, Math.floor(targetCount)));
+    const target = Math.min(50, Math.max(1, Math.floor(targetCount)));
     const existing = await firestoreStore.listClubTables(clubId, true);
     const byNum = new Map<number, SnookerTable>();
     for (const t of existing) byNum.set(t.tableNumber, t);
     const nowIso = new Date().toISOString();
 
-    const ops: Promise<unknown>[] = [];
+    const batch = writeBatch(db);
+    let writeCount = 0;
+
     for (let i = 1; i <= target; i++) {
       const found = byNum.get(i);
       if (!found) {
@@ -671,21 +719,38 @@ export const firestoreStore: DataStore = {
           customQrImage: null,
           updatedAt: nowIso,
         };
-        ops.push(syncTableToFirestore(clubId, tbl, { endRequestedAt: null, activeSessionId: null }));
+        batch.set(doc(db, "clubs", clubId, "tables", tableId), {
+          ...tbl,
+          ratePerMin: null,
+          ratePerHr: null,
+          endRequestedAt: null,
+          activeSessionId: null,
+        });
+        writeCount += 1;
       } else if (!found.isVisible) {
-        ops.push(
-          setDoc(doc(db, "clubs", clubId, "tables", found.id), { isVisible: true, updatedAt: nowIso }, { merge: true })
+        batch.set(
+          doc(db, "clubs", clubId, "tables", found.id),
+          { isVisible: true, updatedAt: nowIso },
+          { merge: true }
         );
+        writeCount += 1;
       }
     }
+
     for (const t of existing) {
       if (t.tableNumber > target && t.status === "available" && t.isVisible) {
-        ops.push(
-          setDoc(doc(db, "clubs", clubId, "tables", t.id), { isVisible: false, updatedAt: nowIso }, { merge: true })
+        batch.set(
+          doc(db, "clubs", clubId, "tables", t.id),
+          { isVisible: false, updatedAt: nowIso },
+          { merge: true }
         );
+        writeCount += 1;
       }
     }
-    await Promise.all(ops);
+
+    if (writeCount > 0) {
+      await batch.commit();
+    }
   },
 
   async getSessionById(sessionId: string) {

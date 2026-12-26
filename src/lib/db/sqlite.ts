@@ -136,7 +136,7 @@ function initializeSchema(db: NodeDatabaseSync) {
       id TEXT PRIMARY KEY,
       club_slug TEXT UNIQUE NOT NULL,
       club_name TEXT NOT NULL,
-      active_table_count INTEGER NOT NULL DEFAULT 5 CHECK (active_table_count >= 1 AND active_table_count <= 30),
+      active_table_count INTEGER NOT NULL DEFAULT 5 CHECK (active_table_count >= 1 AND active_table_count <= 50),
       rate_per_minute_paisa INTEGER NOT NULL DEFAULT 500 CHECK (rate_per_minute_paisa >= 0),
       esewa_qr_image TEXT,
       khalti_qr_image TEXT,

@@ -1083,6 +1083,20 @@ export function ManagerBoard({
     void loadOverview();
   }, [loadOverview]);
 
+  // Apply confirmed Vault saves immediately to ManagerBoard state (zero refresh latency)
+  const handleVaultSnapshot = useCallback((nextConfig: HouseConfig, nextTables: LiveTableCardData[]) => {
+    setData((curr) => {
+      if (!curr) return curr;
+      return recomputeSnapshotDerived(
+        {
+          ...curr,
+          config: nextConfig,
+        },
+        nextTables
+      );
+    });
+  }, []);
+
   // Immediately patch uploaded/removed Payment QR in ManagerBoard state (~16ms, zero re-fetch)
   const handleVaultQrPatch = useCallback(
     (slotKey: "esewaQrImage" | "khaltiQrImage" | "bankQrImage", value: string | null) => {
@@ -1439,6 +1453,7 @@ export function ManagerBoard({
         initialTables={data.tables}
         onClose={handleCloseVault}
         onChanged={handleVaultChanged}
+        onVaultSnapshot={handleVaultSnapshot}
         onQrPatch={handleVaultQrPatch}
       />
 

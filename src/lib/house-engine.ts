@@ -727,19 +727,16 @@ export async function updateVaultSettings(
     }
 
     if (patchByTableId.size > 0) {
-      await Promise.all(
-        Array.from(patchByTableId.values()).map(({ table, name, customRate }) =>
-          store.updateTable(
-            clubId,
-            table.id,
-            {
-              name,
-              customRatePerMinutePaisa: customRate,
-            },
-            undefined,
-            table
-          )
-        )
+      await store.batchUpdateTables(
+        clubId,
+        Array.from(patchByTableId.values()).map(({ table, name, customRate }) => ({
+          tableId: table.id,
+          patch: {
+            name,
+            customRatePerMinutePaisa: customRate,
+          },
+          knownTable: table,
+        }))
       );
     }
   }
@@ -792,29 +789,34 @@ export async function updateTablesBatchConfig(
     byIdOrCode.set(t.tableCode, t);
   }
 
-  const updates: Promise<SnookerTable>[] = [];
+  const entries: Array<{
+    tableId: string;
+    patch: {
+      name?: string;
+      customRatePerMinutePaisa?: number | null;
+      customQrImage?: string | null;
+    };
+    knownTable: SnookerTable;
+  }> = [];
+
   for (const item of items) {
     const existing = byIdOrCode.get(item.tableId);
     if (!existing) {
       throw new HouseEngineError(`Table not found in your club: ${item.tableId}`, 404, "TABLE_NOT_FOUND");
     }
     const resolvedRate = resolveCustomRatePaisa(item);
-    updates.push(
-      store.updateTable(
-        clubId,
-        existing.id,
-        {
-          name: item.name?.trim() || undefined,
-          customRatePerMinutePaisa: resolvedRate,
-          customQrImage: item.customQrImage,
-        },
-        undefined,
-        existing
-      )
-    );
+    entries.push({
+      tableId: existing.id,
+      patch: {
+        name: item.name?.trim() || undefined,
+        customRatePerMinutePaisa: resolvedRate,
+        customQrImage: item.customQrImage,
+      },
+      knownTable: existing,
+    });
   }
 
-  const updatedTables = await Promise.all(updates);
+  const updatedTables = await store.batchUpdateTables(clubId, entries);
   emitHouseEvent("vault_updated", { clubId, message: "Table names & rates updated" });
   return updatedTables;
 }

@@ -142,6 +142,10 @@ export interface DataStore {
     syncExtra?: { endRequestedAt?: string | null; activeSessionId?: string | null },
     knownTable?: SnookerTable
   ): Promise<SnookerTable>;
+  batchUpdateTables(
+    clubId: string,
+    entries: Array<{ tableId: string; patch: TablePatch; knownTable?: SnookerTable }>
+  ): Promise<SnookerTable[]>;
   syncClubTableCount(clubId: string, targetCount: number): Promise<void>;
 
   getSessionById(sessionId: string): Promise<TableSession | null>;
@@ -473,8 +477,42 @@ const sqliteStore: DataStore = {
     });
   },
 
+  async batchUpdateTables(clubId, entries) {
+    if (entries.length === 0) return [];
+    return withTransaction((db) => {
+      const stmt = db.prepare(`
+        UPDATE house_tables
+        SET name = COALESCE(?, name),
+            status = COALESCE(?, status),
+            is_visible = COALESCE(?, is_visible),
+            custom_rate_per_minute_paisa = CASE WHEN ? = 1 THEN ? ELSE custom_rate_per_minute_paisa END,
+            custom_qr_image = CASE WHEN ? = 1 THEN ? ELSE custom_qr_image END,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        WHERE id = ? AND club_id = ?
+      `);
+      const selectStmt = db.prepare("SELECT * FROM house_tables WHERE id = ?");
+      const results: SnookerTable[] = [];
+      for (const { tableId, patch } of entries) {
+        stmt.run(
+          patch.name ?? null,
+          patch.status ?? null,
+          patch.isVisible !== undefined ? (patch.isVisible ? 1 : 0) : null,
+          patch.customRatePerMinutePaisa !== undefined ? 1 : 0,
+          patch.customRatePerMinutePaisa ?? null,
+          patch.customQrImage !== undefined ? 1 : 0,
+          patch.customQrImage ?? null,
+          tableId,
+          clubId
+        );
+        const row = selectStmt.get(tableId) as Record<string, unknown> | undefined;
+        if (row) results.push(mapSnookerTable(row));
+      }
+      return results;
+    });
+  },
+
   async syncClubTableCount(clubId, targetCount) {
-    const target = Math.min(30, Math.max(1, Math.floor(targetCount)));
+    const target = Math.min(50, Math.max(1, Math.floor(targetCount)));
     withTransaction((db) => {
       for (let i = 1; i <= target; i++) {
         const tableCode = `table-${i}`;

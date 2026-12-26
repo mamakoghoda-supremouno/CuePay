@@ -37,7 +37,11 @@ export async function PATCH(req: Request) {
     const body = vaultConfigSchema.parse(await req.json());
     const config = await updateVaultSettings(clubId, body);
     const snap = await getDashboardSnapshot(clubId);
-    return NextResponse.json({ config, tables: snap.tables });
+    return NextResponse.json({
+      baseUrl: snap.baseUrl,
+      config,
+      tables: snap.tables,
+    });
   } catch (err) {
     return handleApiError(err);
   }

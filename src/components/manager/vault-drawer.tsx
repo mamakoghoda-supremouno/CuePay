@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Building2,
   CheckCircle2,
   Download,
@@ -44,9 +45,19 @@ interface TableDraftRow {
   dirtyRate: boolean;
 }
 
+const MAX_TABLES = 50;
+
 function formatRateInput(val: number): string {
   if (!Number.isFinite(val) || val < 0) return "";
   return String(Math.round(val * 100) / 100);
+}
+
+function parsePositiveRate(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num <= 0 || num > 5_000) return null;
+  return num;
 }
 
 function parseNonNegativeNumber(raw: string): number | null {
@@ -57,12 +68,58 @@ function parseNonNegativeNumber(raw: string): number | null {
   return num;
 }
 
+function parseWholeTableCount(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const num = Number.parseInt(trimmed, 10);
+  if (!Number.isInteger(num) || num < 1 || num > MAX_TABLES) return null;
+  return num;
+}
+
 function buildDraftsFromTables(tableList: LiveTableCardData[]): TableDraftRow[] {
   return [...tableList]
     .sort((a, b) => a.tableNumber - b.tableNumber)
     .map((t) => {
       const rpm = paisaToRupees(t.effectiveRatePerMinutePaisa);
       const rph = paisaToRupees(t.effectiveHourlyRatePaisa);
+      return {
+        id: t.id,
+        tableNumber: t.tableNumber,
+        tableCode: t.tableCode,
+        name: t.name,
+        ratePerMinStr: formatRateInput(rpm),
+        ratePerHrStr: formatRateInput(rph),
+        hasCustomRate: t.customRatePerMinutePaisa !== null,
+        dirtyName: false,
+        dirtyRate: false,
+      };
+    });
+}
+
+function mergeTablesIntoDrafts(
+  prevDrafts: TableDraftRow[],
+  serverTables: LiveTableCardData[],
+  clearedIds?: Set<string> | "all"
+): TableDraftRow[] {
+  const prevById = new Map(prevDrafts.map((r) => [r.id, r]));
+  return [...serverTables]
+    .sort((a, b) => a.tableNumber - b.tableNumber)
+    .map((t) => {
+      const prev = prevById.get(t.id);
+      const shouldClear = clearedIds === "all" || (clearedIds ? clearedIds.has(t.id) : false);
+      const rpm = paisaToRupees(t.effectiveRatePerMinutePaisa);
+      const rph = paisaToRupees(t.effectiveHourlyRatePaisa);
+      if (prev && !shouldClear && (prev.dirtyName || prev.dirtyRate)) {
+        return {
+          ...prev,
+          tableNumber: t.tableNumber,
+          tableCode: t.tableCode,
+          name: prev.dirtyName ? prev.name : t.name,
+          ratePerMinStr: prev.dirtyRate ? prev.ratePerMinStr : formatRateInput(rpm),
+          ratePerHrStr: prev.dirtyRate ? prev.ratePerHrStr : formatRateInput(rph),
+          hasCustomRate: prev.dirtyRate ? prev.hasCustomRate : t.customRatePerMinutePaisa !== null,
+        };
+      }
       return {
         id: t.id,
         tableNumber: t.tableNumber,
@@ -211,6 +268,7 @@ export const VaultDrawer = React.memo(function VaultDrawer({
   initialTables = [],
   onClose,
   onChanged,
+  onVaultSnapshot,
   onQrPatch,
 }: {
   open: boolean;
@@ -219,6 +277,7 @@ export const VaultDrawer = React.memo(function VaultDrawer({
   initialTables?: LiveTableCardData[];
   onClose: () => void;
   onChanged: () => void;
+  onVaultSnapshot?: (config: HouseConfig, tables: LiveTableCardData[]) => void;
   onQrPatch?: (slotKey: PaymentQrSlotKey, value: string | null) => void;
 }) {
   const [tab, setTab] = useState<VaultTab>(initialTab);
@@ -226,9 +285,15 @@ export const VaultDrawer = React.memo(function VaultDrawer({
   const [loadingTables, setLoadingTables] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savingTables, setSavingTables] = useState(false);
+  const [savingRowId, setSavingRowId] = useState<string | null>(null);
   const [applyingAllRates, setApplyingAllRates] = useState(false);
   const [downloadingAll, setDownloadingAll] = useState(false);
   const [msg, setMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+  const [savedDialog, setSavedDialog] = useState<{
+    title: string;
+    summary: string;
+    details?: string[];
+  } | null>(null);
 
   const [config, setConfig] = useState<HouseConfig | null>(initialConfig);
   const [tables, setTables] = useState<VaultTable[]>([]);
@@ -250,7 +315,7 @@ export const VaultDrawer = React.memo(function VaultDrawer({
   const [tableDrafts, setTableDrafts] = useState<TableDraftRow[]>(() =>
     buildDraftsFromTables(initialTables)
   );
-  const userEditedRef = useRef(false);
+  const topEditedRef = useRef(false);
 
   // 3 Separate Payment QR Upload Slots (ZERO defaults)
   const [paymentQrs, setPaymentQrs] = useState<Record<PaymentQrSlotKey, string | null>>({
@@ -259,20 +324,29 @@ export const VaultDrawer = React.memo(function VaultDrawer({
     bankQrImage: initialConfig?.bankQrImage ?? null,
   });
 
-  const hydrateForms = useCallback((cfg: HouseConfig, tbls: LiveTableCardData[]) => {
+  const hydrateTopControls = useCallback((cfg: HouseConfig) => {
     setClubName(cfg.clubName);
     setTableCountStr(String(cfg.activeTableCount));
     const rpm = paisaToRupees(cfg.ratePerMinutePaisa);
     setRatePerMinRs(formatRateInput(rpm));
     setRatePerHrRs(formatRateInput(rpm * 60));
-    setTableDrafts(buildDraftsFromTables(tbls));
     setPaymentQrs({
       esewaQrImage: cfg.esewaQrImage ?? null,
       khaltiQrImage: cfg.khaltiQrImage ?? null,
       bankQrImage: cfg.bankQrImage ?? null,
     });
-    userEditedRef.current = false;
+    topEditedRef.current = false;
   }, []);
+
+  const hydrateForms = useCallback(
+    (cfg: HouseConfig, tbls: LiveTableCardData[], clearedIds?: Set<string> | "all") => {
+      hydrateTopControls(cfg);
+      setTableDrafts((prev) =>
+        clearedIds === "all" ? buildDraftsFromTables(tbls) : mergeTablesIntoDrafts(prev, tbls, clearedIds)
+      );
+    },
+    [hydrateTopControls]
+  );
 
   const loadVault = useCallback(
     async (hasInitial = false, forceHydrate = false) => {
@@ -289,25 +363,32 @@ export const VaultDrawer = React.memo(function VaultDrawer({
         setBaseUrl(json.baseUrl || "");
         setConfig(json.config);
         setTables(json.tables);
-        if (forceHydrate || !userEditedRef.current) {
-          hydrateForms(json.config, json.tables);
+        if (forceHydrate) {
+          hydrateForms(json.config, json.tables, "all");
+        } else {
+          if (!topEditedRef.current) {
+            hydrateTopControls(json.config);
+          }
+          // Merge safely so active user edits in ANY row are NEVER overwritten by background loads
+          setTableDrafts((prev) => mergeTablesIntoDrafts(prev, json.tables));
         }
       } finally {
         setLoading(false);
         setLoadingTables(false);
       }
     },
-    [hydrateForms]
+    [hydrateForms, hydrateTopControls]
   );
 
   useEffect(() => {
     if (!open) return;
     setMsg(null);
+    setSavedDialog(null);
     setTab(initialTab);
-    userEditedRef.current = false;
+    topEditedRef.current = false;
     if (initialConfig) {
       setConfig(initialConfig);
-      hydrateForms(initialConfig, initialTables);
+      hydrateForms(initialConfig, initialTables, "all");
       setLoading(false);
     }
     void loadVault(Boolean(initialConfig), false);
@@ -316,21 +397,25 @@ export const VaultDrawer = React.memo(function VaultDrawer({
 
   function notify(type: "ok" | "err", text: string) {
     setMsg({ type, text });
-    setTimeout(() => setMsg(null), 4500);
+    if (type === "ok") {
+      setTimeout(() => {
+        setMsg((curr) => (curr?.text === text ? null : curr));
+      }, 4500);
+    }
   }
 
   function handleClubNameChange(val: string) {
-    userEditedRef.current = true;
+    topEditedRef.current = true;
     setClubName(val);
   }
 
   function handleTableCountChange(val: string) {
-    userEditedRef.current = true;
+    topEditedRef.current = true;
     setTableCountStr(val);
   }
 
   function handlePerMinuteChange(val: string) {
-    userEditedRef.current = true;
+    topEditedRef.current = true;
     setRatePerMinRs(val);
     if (val.trim() === "") {
       setRatePerHrRs("");
@@ -343,7 +428,7 @@ export const VaultDrawer = React.memo(function VaultDrawer({
   }
 
   function handlePerHourChange(val: string) {
-    userEditedRef.current = true;
+    topEditedRef.current = true;
     setRatePerHrRs(val);
     if (val.trim() === "") {
       setRatePerMinRs("");
@@ -356,14 +441,12 @@ export const VaultDrawer = React.memo(function VaultDrawer({
   }
 
   function handleTableNameChange(tableId: string, val: string) {
-    userEditedRef.current = true;
     setTableDrafts((prev) =>
       prev.map((row) => (row.id === tableId ? { ...row, name: val, dirtyName: true } : row))
     );
   }
 
   function handleTableRateMinChange(tableId: string, val: string) {
-    userEditedRef.current = true;
     setTableDrafts((prev) =>
       prev.map((row) => {
         if (row.id !== tableId) return row;
@@ -389,7 +472,6 @@ export const VaultDrawer = React.memo(function VaultDrawer({
   }
 
   function handleTableRateHrChange(tableId: string, val: string) {
-    userEditedRef.current = true;
     setTableDrafts((prev) =>
       prev.map((row) => {
         if (row.id !== tableId) return row;
@@ -414,51 +496,82 @@ export const VaultDrawer = React.memo(function VaultDrawer({
     );
   }
 
+  function validateRow(row: TableDraftRow, requireRate: boolean): {
+    error?: string;
+    name?: string;
+    rpm?: number;
+    rph?: number;
+  } {
+    const cleanName = row.name.trim();
+    if (!cleanName) {
+      return { error: `Table #${row.tableNumber} name cannot be empty.` };
+    }
+    if (cleanName.length > 60) {
+      return { error: `Table #${row.tableNumber} name must be 60 characters or less.` };
+    }
+    if (!requireRate) {
+      return { name: cleanName };
+    }
+    const rpm = parsePositiveRate(row.ratePerMinStr);
+    if (rpm === null) {
+      return {
+        error: `Please enter a valid positive rate (greater than 0) for ${cleanName}.`,
+      };
+    }
+    const roundedRpm = Math.round(rpm * 100) / 100;
+    const roundedRph = Math.round(roundedRpm * 60 * 100) / 100;
+    return { name: cleanName, rpm: roundedRpm, rph: roundedRph };
+  }
+
   function buildValidatedDirtyTableUpdates(includeAllRows = false): {
     error?: string;
     updates: Array<{
       tableId: string;
-      name?: string;
+      name: string;
       customRatePerMinutePaisa?: number | null;
       ratePerMin?: number | null;
       ratePerHr?: number | null;
+      summaryLabel: string;
     }>;
   } {
     const updates: Array<{
       tableId: string;
-      name?: string;
+      name: string;
       customRatePerMinutePaisa?: number | null;
       ratePerMin?: number | null;
       ratePerHr?: number | null;
+      summaryLabel: string;
     }> = [];
 
     for (const row of tableDrafts) {
       if (!includeAllRows && !row.dirtyName && !row.dirtyRate) continue;
-      const cleanName = row.name.trim() || `Table ${row.tableNumber}`;
+      const shouldWriteRate = row.dirtyRate || (includeAllRows && row.hasCustomRate);
+      const checked = validateRow(row, shouldWriteRate);
+      if (checked.error) {
+        return { error: checked.error, updates: [] };
+      }
+      const cleanName = checked.name!;
+      const displayRpm =
+        checked.rpm ?? (parsePositiveRate(row.ratePerMinStr) ?? paisaToRupees(config?.ratePerMinutePaisa ?? 500));
+      const displayRph = checked.rph ?? Math.round(displayRpm * 60 * 100) / 100;
+
       const patch: {
         tableId: string;
-        name?: string;
+        name: string;
         customRatePerMinutePaisa?: number | null;
         ratePerMin?: number | null;
         ratePerHr?: number | null;
-      } = { tableId: row.id };
+        summaryLabel: string;
+      } = {
+        tableId: row.id,
+        name: cleanName,
+        summaryLabel: `${cleanName} — NPR ${formatRateInput(displayRpm)}/min (NPR ${formatRateInput(displayRph)}/hr)`,
+      };
 
-      if (includeAllRows || row.dirtyName) {
-        patch.name = cleanName;
-      }
-      if (row.dirtyRate || (includeAllRows && row.hasCustomRate)) {
-        const rpm = parseNonNegativeNumber(row.ratePerMinStr);
-        if (rpm === null) {
-          return {
-            error: `Please enter a valid non-negative rate for ${cleanName}.`,
-            updates: [],
-          };
-        }
-        const roundedRpm = Math.round(rpm * 100) / 100;
-        const roundedRph = Math.round(roundedRpm * 60 * 100) / 100;
-        patch.customRatePerMinutePaisa = rupeesToPaisa(roundedRpm);
-        patch.ratePerMin = roundedRpm;
-        patch.ratePerHr = roundedRph;
+      if (shouldWriteRate && checked.rpm !== undefined && checked.rph !== undefined) {
+        patch.customRatePerMinutePaisa = rupeesToPaisa(checked.rpm);
+        patch.ratePerMin = checked.rpm;
+        patch.ratePerHr = checked.rph;
       }
       updates.push(patch);
     }
@@ -466,16 +579,41 @@ export const VaultDrawer = React.memo(function VaultDrawer({
     return { updates };
   }
 
+  function applyConfirmedSnapshot(
+    nextConfig: HouseConfig,
+    nextTables: LiveTableCardData[],
+    clearedIds?: Set<string> | "all"
+  ) {
+    setConfig(nextConfig);
+    setTableDrafts((prev) => mergeTablesIntoDrafts(prev, nextTables, clearedIds));
+    if (onVaultSnapshot) {
+      onVaultSnapshot(nextConfig, nextTables);
+    } else {
+      onChanged();
+    }
+    // Quietly refresh Table QRs tab in background without overwriting any remaining dirty drafts
+    void loadVault(true, false);
+  }
+
   async function saveGeneralSettings() {
-    const parsedCount = Number.parseInt(tableCountStr.trim(), 10);
-    if (!Number.isFinite(parsedCount) || parsedCount < 1 || parsedCount > 30) {
-      notify("err", "Please enter a valid number of tables between 1 and 30.");
+    setMsg(null);
+    const parsedCount = parseWholeTableCount(tableCountStr);
+    if (parsedCount === null) {
+      notify("err", `Number of tables must be a whole number between 1 and ${MAX_TABLES}.`);
       return;
     }
 
-    const parsedDefaultRpm = parseNonNegativeNumber(ratePerMinRs);
+    const parsedDefaultRpm = parsePositiveRate(ratePerMinRs);
     if (parsedDefaultRpm === null) {
-      notify("err", "Please enter a valid default rate per minute.");
+      notify("err", "Default rate per minute must be a valid positive number greater than 0.");
+      return;
+    }
+    const roundedDefaultRpm = Math.round(parsedDefaultRpm * 100) / 100;
+    const roundedDefaultRph = Math.round(roundedDefaultRpm * 60 * 100) / 100;
+
+    const cleanClubName = clubName.trim() || config?.clubName || "My Snooker Club";
+    if (cleanClubName.length < 2) {
+      notify("err", "Club name must be at least 2 characters.");
       return;
     }
 
@@ -485,36 +623,124 @@ export const VaultDrawer = React.memo(function VaultDrawer({
       return;
     }
 
+    const prevCount = config?.activeTableCount ?? tableDrafts.length;
+
     setSaving(true);
     try {
       const res = await fetch("/api/vault", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          clubName: clubName.trim() || config?.clubName || "My Snooker Club",
+          clubName: cleanClubName,
           activeTableCount: parsedCount,
-          ratePerMinutePaisa: rupeesToPaisa(parsedDefaultRpm),
-          ...(dirtyTableUpdates.length > 0 ? { tables: dirtyTableUpdates } : {}),
+          ratePerMinutePaisa: rupeesToPaisa(roundedDefaultRpm),
+          ...(dirtyTableUpdates.length > 0
+            ? {
+                tables: dirtyTableUpdates.map(({ summaryLabel: _lbl, ...payload }) => {
+                  void _lbl;
+                  return payload;
+                }),
+              }
+            : {}),
         }),
       });
-      const json = await res.json();
-      if (!res.ok) {
-        notify("err", json.error || "Could not save Vault settings");
+      const json = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        config?: HouseConfig;
+        tables?: LiveTableCardData[];
+      };
+      if (!res.ok || !json.config || !Array.isArray(json.tables)) {
+        notify("err", json.error || `Could not save Vault settings (HTTP ${res.status}).`);
         return;
       }
-      if (json.config && Array.isArray(json.tables)) {
-        setConfig(json.config);
-        hydrateForms(json.config, json.tables);
+
+      hydrateTopControls(json.config);
+      applyConfirmedSnapshot(json.config, json.tables, "all");
+
+      const addedCount = Math.max(0, json.tables.length - prevCount);
+      const details: string[] = [
+        `Default rate: NPR ${formatRateInput(roundedDefaultRpm)}/min (NPR ${formatRateInput(roundedDefaultRph)}/hr)`,
+      ];
+      if (addedCount > 0) {
+        details.push(
+          `Added ${addedCount} new ${addedCount === 1 ? "table" : "tables"} (Tables ${prevCount + 1}–${json.tables.length}) while preserving existing custom names & rates.`
+        );
       }
-      notify("ok", "Club profile, default rates & table settings saved!");
-      await loadVault(true, true);
-      onChanged();
+      if (dirtyTableUpdates.length > 0) {
+        details.push(
+          `Also saved ${dirtyTableUpdates.length} customized ${dirtyTableUpdates.length === 1 ? "table" : "tables"}.`
+        );
+      }
+
+      setSavedDialog({
+        title: "Successfully Saved",
+        summary: `Successfully saved: ${json.tables.length} ${json.tables.length === 1 ? "table" : "tables"} updated`,
+        details,
+      });
+    } catch (err) {
+      notify(
+        "err",
+        err instanceof Error ? `Network error while saving: ${err.message}` : "Network error while saving Vault settings."
+      );
     } finally {
       setSaving(false);
     }
   }
 
+  async function saveSingleTableRow(row: TableDraftRow) {
+    setMsg(null);
+    const checked = validateRow(row, true);
+    if (checked.error || !checked.name || checked.rpm === undefined || checked.rph === undefined) {
+      notify("err", checked.error || "Invalid table settings.");
+      return;
+    }
+
+    const cleanName = checked.name;
+    const roundedRpm = checked.rpm;
+    const roundedRph = checked.rph;
+
+    setSavingRowId(row.id);
+    try {
+      const res = await fetch("/api/vault/table", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          tableId: row.id,
+          name: cleanName,
+          customRatePerMinutePaisa: rupeesToPaisa(roundedRpm),
+          ratePerMin: roundedRpm,
+          ratePerHr: roundedRph,
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        config?: HouseConfig;
+        tables?: LiveTableCardData[];
+      };
+      if (!res.ok || !json.config || !Array.isArray(json.tables)) {
+        notify("err", json.error || `Could not save ${cleanName} (HTTP ${res.status}).`);
+        return;
+      }
+
+      // Clear dirty state ONLY for this saved row; keep any unsaved edits in OTHER rows untouched!
+      applyConfirmedSnapshot(json.config, json.tables, new Set([row.id]));
+
+      setSavedDialog({
+        title: "Successfully Saved",
+        summary: `Successfully saved: ${cleanName} — NPR ${formatRateInput(roundedRpm)}/min (NPR ${formatRateInput(roundedRph)}/hr)`,
+      });
+    } catch (err) {
+      notify(
+        "err",
+        err instanceof Error ? `Network error saving ${cleanName}: ${err.message}` : `Network error saving ${cleanName}.`
+      );
+    } finally {
+      setSavingRowId(null);
+    }
+  }
+
   async function saveTableGridSettings() {
+    setMsg(null);
     const hasAnyDirty = tableDrafts.some((r) => r.dirtyName || r.dirtyRate);
     const { error: tableErr, updates } = buildValidatedDirtyTableUpdates(!hasAnyDirty);
     if (tableErr) {
@@ -522,22 +748,8 @@ export const VaultDrawer = React.memo(function VaultDrawer({
       return;
     }
 
-    // Check if top default controls also have unsaved edits; if so, save both together
-    const parsedCount = Number.parseInt(tableCountStr.trim(), 10);
-    const parsedDefaultRpm = parseNonNegativeNumber(ratePerMinRs);
-    const topModified =
-      Boolean(config) &&
-      (clubName.trim() !== config!.clubName ||
-        (Number.isFinite(parsedCount) && parsedCount !== config!.activeTableCount) ||
-        (parsedDefaultRpm !== null && rupeesToPaisa(parsedDefaultRpm) !== config!.ratePerMinutePaisa));
-
-    if (topModified) {
-      await saveGeneralSettings();
-      return;
-    }
-
     if (updates.length === 0) {
-      notify("ok", "All table names & rates are already up to date.");
+      notify("ok", "No tables to save.");
       return;
     }
 
@@ -546,49 +758,68 @@ export const VaultDrawer = React.memo(function VaultDrawer({
       const res = await fetch("/api/vault/table", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tables: updates }),
+        body: JSON.stringify({
+          tables: updates.map(({ summaryLabel: _lbl, ...payload }) => {
+            void _lbl;
+            return payload;
+          }),
+        }),
       });
-      const json = await res.json();
-      if (!res.ok) {
-        notify("err", json.error || "Could not save table names & rates");
+      const json = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        config?: HouseConfig;
+        tables?: LiveTableCardData[];
+      };
+      if (!res.ok || !json.config || !Array.isArray(json.tables)) {
+        notify("err", json.error || `Could not save table changes (HTTP ${res.status}).`);
         return;
       }
-      notify("ok", "Custom table names & rates saved to Cloud Firestore!");
-      await loadVault(true, true);
-      onChanged();
+
+      const savedIds = new Set(updates.map((u) => u.tableId));
+      applyConfirmedSnapshot(json.config, json.tables, savedIds);
+
+      const previewDetails = updates.slice(0, 8).map((u) => u.summaryLabel);
+      if (updates.length > 8) {
+        previewDetails.push(`…and ${updates.length - 8} more tables`);
+      }
+
+      setSavedDialog({
+        title: "Successfully Saved",
+        summary: `Successfully saved: ${updates.length} ${updates.length === 1 ? "table" : "tables"} updated`,
+        details: previewDetails,
+      });
+    } catch (err) {
+      notify(
+        "err",
+        err instanceof Error ? `Network error saving tables: ${err.message}` : "Network error saving table changes."
+      );
     } finally {
       setSavingTables(false);
     }
   }
 
   async function handleApplyDefaultRateToAll() {
-    const parsedDefaultRpm = parseNonNegativeNumber(ratePerMinRs);
+    setMsg(null);
+    const parsedDefaultRpm = parsePositiveRate(ratePerMinRs);
     if (parsedDefaultRpm === null) {
-      notify("err", "Please enter a valid default rate per minute first.");
+      notify("err", "Please enter a valid positive default rate per minute first.");
       return;
     }
-    const defaultRpmPaisa = rupeesToPaisa(parsedDefaultRpm);
-    const defaultMinStr = formatRateInput(parsedDefaultRpm);
-    const defaultHrStr = formatRateInput(parsedDefaultRpm * 60);
+    const roundedDefaultRpm = Math.round(parsedDefaultRpm * 100) / 100;
+    const roundedDefaultRph = Math.round(roundedDefaultRpm * 60 * 100) / 100;
+    const defaultRpmPaisa = rupeesToPaisa(roundedDefaultRpm);
 
     // Preserve any unsaved custom table names while resetting all rates to default
-    const dirtyNameUpdates = tableDrafts
-      .filter((row) => row.dirtyName)
-      .map((row) => ({
-        tableId: row.id,
-        name: row.name.trim() || `Table ${row.tableNumber}`,
-      }));
-
-    // Instant UI update in the grid
-    setTableDrafts((prev) =>
-      prev.map((row) => ({
-        ...row,
-        ratePerMinStr: defaultMinStr,
-        ratePerHrStr: defaultHrStr,
-        hasCustomRate: false,
-        dirtyRate: false,
-      }))
-    );
+    const dirtyNameUpdates: Array<{ tableId: string; name: string }> = [];
+    for (const row of tableDrafts) {
+      if (!row.dirtyName) continue;
+      const checked = validateRow(row, false);
+      if (checked.error || !checked.name) {
+        notify("err", checked.error || "Invalid table name.");
+        return;
+      }
+      dirtyNameUpdates.push({ tableId: row.id, name: checked.name });
+    }
 
     setApplyingAllRates(true);
     try {
@@ -601,22 +832,31 @@ export const VaultDrawer = React.memo(function VaultDrawer({
           ...(dirtyNameUpdates.length > 0 ? { tables: dirtyNameUpdates } : {}),
         }),
       });
-      const json = await res.json();
-      if (!res.ok) {
-        notify("err", json.error || "Could not apply default rate to all tables");
-        await loadVault(true, true);
+      const json = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        config?: HouseConfig;
+        tables?: LiveTableCardData[];
+      };
+      if (!res.ok || !json.config || !Array.isArray(json.tables)) {
+        notify("err", json.error || `Could not apply default rate to all tables (HTTP ${res.status}).`);
         return;
       }
-      if (json.config && Array.isArray(json.tables)) {
-        setConfig(json.config);
-        hydrateForms(json.config, json.tables);
-      }
+
+      hydrateTopControls(json.config);
+      applyConfirmedSnapshot(json.config, json.tables, "all");
+
+      setSavedDialog({
+        title: "Successfully Saved",
+        summary: `Successfully saved: Applied default rate NPR ${formatRateInput(roundedDefaultRpm)}/min (NPR ${formatRateInput(roundedDefaultRph)}/hr) to all ${json.tables.length} tables`,
+        details: ["All custom table names were preserved."],
+      });
+    } catch (err) {
       notify(
-        "ok",
-        `Applied default rate (${formatNpr(defaultRpmPaisa)}/min • ${formatNpr(defaultRpmPaisa * 60)}/hr) to all tables!`
+        "err",
+        err instanceof Error
+          ? `Network error applying default rate: ${err.message}`
+          : "Network error applying default rate to all tables."
       );
-      await loadVault(true, true);
-      onChanged();
     } finally {
       setApplyingAllRates(false);
     }
@@ -746,10 +986,12 @@ export const VaultDrawer = React.memo(function VaultDrawer({
   if (!open) return null;
 
   const uploadedCount = Object.values(paymentQrs).filter(Boolean).length;
+  const anyBulkBusy = saving || savingTables || applyingAllRates || savingRowId !== null;
+  const dirtyRowCount = tableDrafts.filter((r) => r.dirtyName || r.dirtyRate).length;
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-slate-950/75" role="dialog" aria-modal="true">
-      <aside className="relative z-10 flex h-full w-full max-w-2xl flex-col border-l border-slate-700/80 bg-slate-900 shadow-lg">
+      <aside className="relative z-10 flex h-full w-full max-w-3xl flex-col border-l border-slate-700/80 bg-slate-900 shadow-lg">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-800 px-6 py-4">
           <div>
@@ -791,14 +1033,29 @@ export const VaultDrawer = React.memo(function VaultDrawer({
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
           {msg && (
             <div
-              className={`rounded-xl border px-4 py-3 text-sm font-medium flex items-center gap-2 ${
+              role="alert"
+              className={`rounded-xl border px-4 py-3 text-sm font-medium flex items-center justify-between gap-2 ${
                 msg.type === "ok"
                   ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
-                  : "border-rose-500/35 bg-rose-500/10 text-rose-300"
+                  : "border-rose-500/45 bg-rose-500/10 text-rose-300"
               }`}
             >
-              <CheckCircle2 className="h-4 w-4 shrink-0" />
-              {msg.text}
+              <div className="flex items-center gap-2">
+                {msg.type === "ok" ? (
+                  <CheckCircle2 className="h-4 w-4 shrink-0" />
+                ) : (
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                )}
+                <span>{msg.text}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMsg(null)}
+                aria-label="Dismiss message"
+                className="rounded-md p-1 opacity-75 hover:opacity-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
           )}
 
@@ -837,7 +1094,7 @@ export const VaultDrawer = React.memo(function VaultDrawer({
                     />
                   </div>
                   <div>
-                    <Label htmlFor="vaultTableCount">Number of Tables (1–30)</Label>
+                    <Label htmlFor="vaultTableCount">Number of Tables (1–{MAX_TABLES})</Label>
                     <Input
                       id="vaultTableCount"
                       type="text"
@@ -882,10 +1139,10 @@ export const VaultDrawer = React.memo(function VaultDrawer({
                   <strong className="text-slate-200">
                     {formatNpr(rupeesToPaisa(parseNonNegativeNumber(ratePerMinRs) ?? 0))}/min
                   </strong>
-                  . Increasing tables keeps existing custom table names &amp; rates intact and appends new tables using the default rate.
+                  . Supports up to {MAX_TABLES} tables — increasing tables keeps existing custom table names &amp; rates intact and appends new tables using the default rate.
                 </p>
 
-                <Button onClick={saveGeneralSettings} disabled={saving || savingTables || applyingAllRates} className="w-full sm:w-auto">
+                <Button onClick={saveGeneralSettings} disabled={anyBulkBusy} className="w-full sm:w-auto">
                   <Save className="h-4 w-4" /> {saving ? "Saving..." : "Save / Apply"}
                 </Button>
               </div>
@@ -893,121 +1150,160 @@ export const VaultDrawer = React.memo(function VaultDrawer({
               {/* Editable Per-Table Name & Rate Grid */}
               {tableDrafts.length > 0 && (
                 <div className="rounded-2xl border border-slate-800 bg-slate-950/60 p-5 space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
                       <h3 className="text-sm font-semibold text-white flex items-center gap-2">
                         <Table2 className="h-4 w-4 text-emerald-400" />
                         Per-Table Names &amp; Rates ({tableDrafts.length})
                       </h3>
                       <p className="text-xs text-slate-400 mt-0.5">
-                        Customize any table&apos;s name or rate below. Editing /min or /hr syncs the other automatically.
+                        Edit any table and click its row <strong>Save</strong> button, or use{" "}
+                        <strong>Save All Changes</strong> to save multiple rows at once.
                       </p>
                     </div>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      onClick={handleApplyDefaultRateToAll}
-                      disabled={applyingAllRates || saving || savingTables}
-                      title="Reset every table's rate to the top Default Rate (preserves custom table names)"
-                    >
-                      <RotateCcw className="h-3.5 w-3.5 text-emerald-400" />
-                      {applyingAllRates ? "Applying..." : "Apply Default Rate to All"}
-                    </Button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        size="sm"
+                        onClick={saveTableGridSettings}
+                        disabled={anyBulkBusy}
+                      >
+                        <Save className="h-3.5 w-3.5" />
+                        {savingTables
+                          ? "Saving..."
+                          : dirtyRowCount > 0
+                          ? `Save All Changes (${dirtyRowCount})`
+                          : "Save All Changes"}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={handleApplyDefaultRateToAll}
+                        disabled={anyBulkBusy}
+                        title="Reset every table's rate to the top Default Rate (preserves custom table names)"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5 text-emerald-400" />
+                        {applyingAllRates ? "Saving..." : "Apply Default Rate to All"}
+                      </Button>
+                    </div>
                   </div>
 
                   <div className="space-y-3">
-                    {tableDrafts.map((row) => (
-                      <div
-                        key={row.id}
-                        className={`rounded-xl border p-3.5 space-y-2.5 transition-colors ${
-                          row.dirtyName || row.dirtyRate
-                            ? "border-emerald-500/45 bg-emerald-500/5"
-                            : "border-slate-800 bg-slate-900/60"
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <span className="flex h-6 min-w-[1.75rem] items-center justify-center rounded-md bg-slate-800 px-1.5 font-mono text-xs font-bold text-emerald-400">
-                              #{row.tableNumber}
+                    {tableDrafts.map((row) => {
+                      const isRowSaving = savingRowId === row.id;
+                      const isRowDirty = row.dirtyName || row.dirtyRate;
+                      return (
+                        <div
+                          key={row.id}
+                          className={`rounded-xl border p-3.5 space-y-2.5 transition-colors ${
+                            isRowDirty
+                              ? "border-emerald-500/45 bg-emerald-500/5"
+                              : "border-slate-800 bg-slate-900/60"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span className="flex h-6 min-w-[1.75rem] items-center justify-center rounded-md bg-slate-800 px-1.5 font-mono text-xs font-bold text-emerald-400">
+                                #{row.tableNumber}
+                              </span>
+                              <span className="text-[11px] font-mono text-slate-500">{row.tableCode}</span>
+                              {isRowDirty && (
+                                <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                                  Unsaved
+                                </span>
+                              )}
+                            </div>
+                            <span
+                              className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                                row.hasCustomRate
+                                  ? "border-amber-500/35 bg-amber-500/15 text-amber-300"
+                                  : "border-slate-700 bg-slate-900 text-slate-400"
+                              }`}
+                            >
+                              {row.hasCustomRate ? "Custom Rate" : "Default Rate"}
                             </span>
-                            <span className="text-[11px] font-mono text-slate-500">{row.tableCode}</span>
                           </div>
-                          <span
-                            className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                              row.hasCustomRate
-                                ? "border-amber-500/35 bg-amber-500/15 text-amber-300"
-                                : "border-slate-700 bg-slate-900 text-slate-400"
-                            }`}
-                          >
-                            {row.hasCustomRate ? "Custom Rate" : "Default Rate"}
-                          </span>
+
+                          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12 sm:items-end">
+                            <div className="sm:col-span-5">
+                              <Label htmlFor={`vaultTableName-${row.tableNumber}`} className="text-[11px]">
+                                Table Name
+                              </Label>
+                              <Input
+                                id={`vaultTableName-${row.tableNumber}`}
+                                type="text"
+                                value={row.name}
+                                onChange={(e) => handleTableNameChange(row.id, e.target.value)}
+                                placeholder={`Table ${row.tableNumber}`}
+                                aria-label={`Table ${row.tableNumber} Name`}
+                                className="h-9 text-sm"
+                              />
+                            </div>
+
+                            <div className="sm:col-span-2">
+                              <Label htmlFor={`vaultTableRateMin-${row.tableNumber}`} className="text-[11px]">
+                                Rate / min
+                              </Label>
+                              <Input
+                                id={`vaultTableRateMin-${row.tableNumber}`}
+                                type="text"
+                                inputMode="decimal"
+                                value={row.ratePerMinStr}
+                                onChange={(e) => handleTableRateMinChange(row.id, e.target.value)}
+                                placeholder={ratePerMinRs || "4"}
+                                aria-label={`Table ${row.tableNumber} Rate per Minute`}
+                                className="h-9 font-mono text-sm text-emerald-300"
+                              />
+                            </div>
+
+                            <div className="sm:col-span-3">
+                              <Label htmlFor={`vaultTableRateHr-${row.tableNumber}`} className="text-[11px]">
+                                Rate / hr (NPR)
+                              </Label>
+                              <Input
+                                id={`vaultTableRateHr-${row.tableNumber}`}
+                                type="text"
+                                inputMode="decimal"
+                                value={row.ratePerHrStr}
+                                onChange={(e) => handleTableRateHrChange(row.id, e.target.value)}
+                                placeholder={ratePerHrRs || "240"}
+                                aria-label={`Table ${row.tableNumber} Rate per Hour`}
+                                className="h-9 font-mono text-sm text-sky-300"
+                              />
+                            </div>
+
+                            <div className="sm:col-span-2">
+                              <Button
+                                id={`vaultTableSave-${row.tableNumber}`}
+                                size="sm"
+                                variant={isRowDirty ? "default" : "secondary"}
+                                className="h-9 w-full"
+                                disabled={anyBulkBusy}
+                                onClick={() => saveSingleTableRow(row)}
+                                aria-label={`Save Table ${row.tableNumber}`}
+                              >
+                                <Save className="h-3.5 w-3.5" />
+                                {isRowSaving ? "Saving..." : "Save"}
+                              </Button>
+                            </div>
+                          </div>
                         </div>
-
-                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
-                          <div className="sm:col-span-6">
-                            <Label htmlFor={`vaultTableName-${row.tableNumber}`} className="text-[11px]">
-                              Table Name
-                            </Label>
-                            <Input
-                              id={`vaultTableName-${row.tableNumber}`}
-                              type="text"
-                              value={row.name}
-                              onChange={(e) => handleTableNameChange(row.id, e.target.value)}
-                              placeholder={`Table ${row.tableNumber}`}
-                              aria-label={`Table ${row.tableNumber} Name`}
-                              className="h-9 text-sm"
-                            />
-                          </div>
-
-                          <div className="sm:col-span-3">
-                            <Label htmlFor={`vaultTableRateMin-${row.tableNumber}`} className="text-[11px]">
-                              Rate / min (NPR)
-                            </Label>
-                            <Input
-                              id={`vaultTableRateMin-${row.tableNumber}`}
-                              type="text"
-                              inputMode="decimal"
-                              value={row.ratePerMinStr}
-                              onChange={(e) => handleTableRateMinChange(row.id, e.target.value)}
-                              placeholder={ratePerMinRs || "4"}
-                              aria-label={`Table ${row.tableNumber} Rate per Minute`}
-                              className="h-9 font-mono text-sm text-emerald-300"
-                            />
-                          </div>
-
-                          <div className="sm:col-span-3">
-                            <Label htmlFor={`vaultTableRateHr-${row.tableNumber}`} className="text-[11px]">
-                              Rate / hr (NPR)
-                            </Label>
-                            <Input
-                              id={`vaultTableRateHr-${row.tableNumber}`}
-                              type="text"
-                              inputMode="decimal"
-                              value={row.ratePerHrStr}
-                              onChange={(e) => handleTableRateHrChange(row.id, e.target.value)}
-                              placeholder={ratePerHrRs || "240"}
-                              aria-label={`Table ${row.tableNumber} Rate per Hour`}
-                              className="h-9 font-mono text-sm text-sky-300"
-                            />
-                          </div>
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                     <span className="text-[11px] text-slate-400">
-                      {tableDrafts.some((r) => r.dirtyName || r.dirtyRate)
-                        ? "You have unsaved table edits."
+                      {dirtyRowCount > 0
+                        ? `${dirtyRowCount} ${dirtyRowCount === 1 ? "table has" : "tables have"} unsaved edits.`
                         : "All table names and rates are saved."}
                     </span>
                     <Button
                       onClick={saveTableGridSettings}
-                      disabled={savingTables || saving || applyingAllRates}
+                      disabled={anyBulkBusy}
                       className="w-full sm:w-auto"
                     >
                       <Save className="h-4 w-4" />
-                      {savingTables ? "Saving Tables..." : "Save Table Names & Rates"}
+                      {savingTables ? "Saving..." : "Save All Changes"}
                     </Button>
                   </div>
                 </div>
@@ -1216,6 +1512,58 @@ export const VaultDrawer = React.memo(function VaultDrawer({
           )}
         </div>
       </aside>
+
+      {/* Clear "Successfully Saved" Confirmation Dialog (Manual Close Only via × or OK) */}
+      {savedDialog && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/75 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="vault-saved-dialog-title"
+        >
+          <div className="relative w-full max-w-md rounded-2xl border border-emerald-500/45 bg-slate-900 p-6 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 border border-emerald-500/35">
+                  <CheckCircle2 className="h-5 w-5 text-emerald-400" />
+                </div>
+                <h3 id="vault-saved-dialog-title" className="text-base font-bold text-white">
+                  {savedDialog.title}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSavedDialog(null)}
+                aria-label="Close confirmation dialog"
+                title="Close"
+                className="shrink-0 rounded-lg border border-slate-700/80 bg-slate-800/70 p-1.5 text-slate-300 hover:bg-slate-700 hover:text-white transition-colors"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-sm font-semibold text-emerald-200">
+              {savedDialog.summary}
+            </div>
+
+            {savedDialog.details && savedDialog.details.length > 0 && (
+              <ul className="space-y-1.5 rounded-xl border border-slate-800 bg-slate-950/70 px-4 py-3 text-xs text-slate-300">
+                {savedDialog.details.map((line, i) => (
+                  <li key={i} className="leading-relaxed">
+                    {line}
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            <div className="flex justify-end pt-1">
+              <Button className="w-full sm:w-auto min-w-[96px]" onClick={() => setSavedDialog(null)}>
+                OK
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 });
