@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Building2,
   CheckCircle2,
@@ -9,9 +9,11 @@ import {
   KeyRound,
   Printer,
   QrCode,
+  RotateCcw,
   Save,
   Sliders,
   Smartphone,
+  Table2,
   Trash2,
   Upload,
   Wallet,
@@ -28,6 +30,51 @@ import type { HouseConfig, LiveTableCardData } from "@/lib/types";
 interface VaultTable extends LiveTableCardData {
   autoQrDataUrl: string;
   displayQrDataUrl: string;
+}
+
+interface TableDraftRow {
+  id: string;
+  tableNumber: number;
+  tableCode: string;
+  name: string;
+  ratePerMinStr: string;
+  ratePerHrStr: string;
+  hasCustomRate: boolean;
+  dirtyName: boolean;
+  dirtyRate: boolean;
+}
+
+function formatRateInput(val: number): string {
+  if (!Number.isFinite(val) || val < 0) return "";
+  return String(Math.round(val * 100) / 100);
+}
+
+function parseNonNegativeNumber(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return num;
+}
+
+function buildDraftsFromTables(tableList: LiveTableCardData[]): TableDraftRow[] {
+  return [...tableList]
+    .sort((a, b) => a.tableNumber - b.tableNumber)
+    .map((t) => {
+      const rpm = paisaToRupees(t.effectiveRatePerMinutePaisa);
+      const rph = paisaToRupees(t.effectiveHourlyRatePaisa);
+      return {
+        id: t.id,
+        tableNumber: t.tableNumber,
+        tableCode: t.tableCode,
+        name: t.name,
+        ratePerMinStr: formatRateInput(rpm),
+        ratePerHrStr: formatRateInput(rph),
+        hasCustomRate: t.customRatePerMinutePaisa !== null,
+        dirtyName: false,
+        dirtyRate: false,
+      };
+    });
 }
 
 type PaymentQrSlotKey = "esewaQrImage" | "khaltiQrImage" | "bankQrImage";
@@ -161,6 +208,7 @@ export const VaultDrawer = React.memo(function VaultDrawer({
   open,
   initialTab = "pricing",
   initialConfig = null,
+  initialTables = [],
   onClose,
   onChanged,
   onQrPatch,
@@ -168,6 +216,7 @@ export const VaultDrawer = React.memo(function VaultDrawer({
   open: boolean;
   initialTab?: VaultTab;
   initialConfig?: HouseConfig | null;
+  initialTables?: LiveTableCardData[];
   onClose: () => void;
   onChanged: () => void;
   onQrPatch?: (slotKey: PaymentQrSlotKey, value: string | null) => void;
@@ -176,6 +225,8 @@ export const VaultDrawer = React.memo(function VaultDrawer({
   const [loading, setLoading] = useState(!initialConfig);
   const [loadingTables, setLoadingTables] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [savingTables, setSavingTables] = useState(false);
+  const [applyingAllRates, setApplyingAllRates] = useState(false);
   const [downloadingAll, setDownloadingAll] = useState(false);
   const [msg, setMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
@@ -183,17 +234,23 @@ export const VaultDrawer = React.memo(function VaultDrawer({
   const [tables, setTables] = useState<VaultTable[]>([]);
   const [baseUrl, setBaseUrl] = useState<string>("");
 
-  // General Vault form
+  // General Vault top default controls (string states so Backspace/Ctrl+A never auto-refills)
   const [clubName, setClubName] = useState(initialConfig?.clubName || "");
-  const [activeTableCount, setActiveTableCount] = useState(initialConfig?.activeTableCount || 5);
+  const [tableCountStr, setTableCountStr] = useState(() =>
+    initialConfig ? String(initialConfig.activeTableCount) : "5"
+  );
   const [ratePerMinRs, setRatePerMinRs] = useState(() =>
-    initialConfig ? String(paisaToRupees(initialConfig.ratePerMinutePaisa)) : "5"
+    initialConfig ? formatRateInput(paisaToRupees(initialConfig.ratePerMinutePaisa)) : "5"
   );
   const [ratePerHrRs, setRatePerHrRs] = useState(() =>
-    initialConfig
-      ? String(Math.round(paisaToRupees(initialConfig.ratePerMinutePaisa) * 60 * 100) / 100)
-      : "300"
+    initialConfig ? formatRateInput(paisaToRupees(initialConfig.ratePerMinutePaisa) * 60) : "300"
   );
+
+  // Per-table editable grid drafts
+  const [tableDrafts, setTableDrafts] = useState<TableDraftRow[]>(() =>
+    buildDraftsFromTables(initialTables)
+  );
+  const userEditedRef = useRef(false);
 
   // 3 Separate Payment QR Upload Slots (ZERO defaults)
   const [paymentQrs, setPaymentQrs] = useState<Record<PaymentQrSlotKey, string | null>>({
@@ -202,51 +259,58 @@ export const VaultDrawer = React.memo(function VaultDrawer({
     bankQrImage: initialConfig?.bankQrImage ?? null,
   });
 
-  const loadVault = useCallback(async (hasInitial = false) => {
-    if (!hasInitial) setLoading(true);
-    setLoadingTables(true);
-    try {
-      const res = await fetch("/api/vault", { cache: "no-store" });
-      if (!res.ok) return;
-      const json = (await res.json()) as { baseUrl?: string; config: HouseConfig; tables: VaultTable[] };
-      setBaseUrl(json.baseUrl || "");
-      setConfig(json.config);
-      setTables(json.tables);
-      setClubName(json.config.clubName);
-      setActiveTableCount(json.config.activeTableCount);
-      const rpm = paisaToRupees(json.config.ratePerMinutePaisa);
-      setRatePerMinRs(String(rpm));
-      setRatePerHrRs(String(Math.round(rpm * 60 * 100) / 100));
-      setPaymentQrs({
-        esewaQrImage: json.config.esewaQrImage ?? null,
-        khaltiQrImage: json.config.khaltiQrImage ?? null,
-        bankQrImage: json.config.bankQrImage ?? null,
-      });
-    } finally {
-      setLoading(false);
-      setLoadingTables(false);
-    }
+  const hydrateForms = useCallback((cfg: HouseConfig, tbls: LiveTableCardData[]) => {
+    setClubName(cfg.clubName);
+    setTableCountStr(String(cfg.activeTableCount));
+    const rpm = paisaToRupees(cfg.ratePerMinutePaisa);
+    setRatePerMinRs(formatRateInput(rpm));
+    setRatePerHrRs(formatRateInput(rpm * 60));
+    setTableDrafts(buildDraftsFromTables(tbls));
+    setPaymentQrs({
+      esewaQrImage: cfg.esewaQrImage ?? null,
+      khaltiQrImage: cfg.khaltiQrImage ?? null,
+      bankQrImage: cfg.bankQrImage ?? null,
+    });
+    userEditedRef.current = false;
   }, []);
+
+  const loadVault = useCallback(
+    async (hasInitial = false, forceHydrate = false) => {
+      if (!hasInitial) setLoading(true);
+      setLoadingTables(true);
+      try {
+        const res = await fetch("/api/vault", { cache: "no-store" });
+        if (!res.ok) return;
+        const json = (await res.json()) as {
+          baseUrl?: string;
+          config: HouseConfig;
+          tables: VaultTable[];
+        };
+        setBaseUrl(json.baseUrl || "");
+        setConfig(json.config);
+        setTables(json.tables);
+        if (forceHydrate || !userEditedRef.current) {
+          hydrateForms(json.config, json.tables);
+        }
+      } finally {
+        setLoading(false);
+        setLoadingTables(false);
+      }
+    },
+    [hydrateForms]
+  );
 
   useEffect(() => {
     if (!open) return;
     setMsg(null);
     setTab(initialTab);
+    userEditedRef.current = false;
     if (initialConfig) {
       setConfig(initialConfig);
-      setClubName(initialConfig.clubName);
-      setActiveTableCount(initialConfig.activeTableCount);
-      const rpm = paisaToRupees(initialConfig.ratePerMinutePaisa);
-      setRatePerMinRs(String(rpm));
-      setRatePerHrRs(String(Math.round(rpm * 60 * 100) / 100));
-      setPaymentQrs({
-        esewaQrImage: initialConfig.esewaQrImage ?? null,
-        khaltiQrImage: initialConfig.khaltiQrImage ?? null,
-        bankQrImage: initialConfig.bankQrImage ?? null,
-      });
+      hydrateForms(initialConfig, initialTables);
       setLoading(false);
     }
-    void loadVault(Boolean(initialConfig));
+    void loadVault(Boolean(initialConfig), false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initialTab]);
 
@@ -255,23 +319,172 @@ export const VaultDrawer = React.memo(function VaultDrawer({
     setTimeout(() => setMsg(null), 4500);
   }
 
+  function handleClubNameChange(val: string) {
+    userEditedRef.current = true;
+    setClubName(val);
+  }
+
+  function handleTableCountChange(val: string) {
+    userEditedRef.current = true;
+    setTableCountStr(val);
+  }
+
   function handlePerMinuteChange(val: string) {
+    userEditedRef.current = true;
     setRatePerMinRs(val);
-    const num = Number(val);
-    if (Number.isFinite(num) && num >= 0) {
-      setRatePerHrRs(String(Math.round(num * 60 * 100) / 100));
+    if (val.trim() === "") {
+      setRatePerHrRs("");
+      return;
+    }
+    const num = parseNonNegativeNumber(val);
+    if (num !== null) {
+      setRatePerHrRs(formatRateInput(num * 60));
     }
   }
 
   function handlePerHourChange(val: string) {
+    userEditedRef.current = true;
     setRatePerHrRs(val);
-    const num = Number(val);
-    if (Number.isFinite(num) && num >= 0) {
-      setRatePerMinRs(String(Math.round((num / 60) * 100) / 100));
+    if (val.trim() === "") {
+      setRatePerMinRs("");
+      return;
+    }
+    const num = parseNonNegativeNumber(val);
+    if (num !== null) {
+      setRatePerMinRs(formatRateInput(num / 60));
     }
   }
 
+  function handleTableNameChange(tableId: string, val: string) {
+    userEditedRef.current = true;
+    setTableDrafts((prev) =>
+      prev.map((row) => (row.id === tableId ? { ...row, name: val, dirtyName: true } : row))
+    );
+  }
+
+  function handleTableRateMinChange(tableId: string, val: string) {
+    userEditedRef.current = true;
+    setTableDrafts((prev) =>
+      prev.map((row) => {
+        if (row.id !== tableId) return row;
+        if (val.trim() === "") {
+          return {
+            ...row,
+            ratePerMinStr: val,
+            ratePerHrStr: "",
+            hasCustomRate: true,
+            dirtyRate: true,
+          };
+        }
+        const num = parseNonNegativeNumber(val);
+        return {
+          ...row,
+          ratePerMinStr: val,
+          ratePerHrStr: num !== null ? formatRateInput(num * 60) : row.ratePerHrStr,
+          hasCustomRate: true,
+          dirtyRate: true,
+        };
+      })
+    );
+  }
+
+  function handleTableRateHrChange(tableId: string, val: string) {
+    userEditedRef.current = true;
+    setTableDrafts((prev) =>
+      prev.map((row) => {
+        if (row.id !== tableId) return row;
+        if (val.trim() === "") {
+          return {
+            ...row,
+            ratePerHrStr: val,
+            ratePerMinStr: "",
+            hasCustomRate: true,
+            dirtyRate: true,
+          };
+        }
+        const num = parseNonNegativeNumber(val);
+        return {
+          ...row,
+          ratePerHrStr: val,
+          ratePerMinStr: num !== null ? formatRateInput(num / 60) : row.ratePerMinStr,
+          hasCustomRate: true,
+          dirtyRate: true,
+        };
+      })
+    );
+  }
+
+  function buildValidatedDirtyTableUpdates(includeAllRows = false): {
+    error?: string;
+    updates: Array<{
+      tableId: string;
+      name?: string;
+      customRatePerMinutePaisa?: number | null;
+      ratePerMin?: number | null;
+      ratePerHr?: number | null;
+    }>;
+  } {
+    const updates: Array<{
+      tableId: string;
+      name?: string;
+      customRatePerMinutePaisa?: number | null;
+      ratePerMin?: number | null;
+      ratePerHr?: number | null;
+    }> = [];
+
+    for (const row of tableDrafts) {
+      if (!includeAllRows && !row.dirtyName && !row.dirtyRate) continue;
+      const cleanName = row.name.trim() || `Table ${row.tableNumber}`;
+      const patch: {
+        tableId: string;
+        name?: string;
+        customRatePerMinutePaisa?: number | null;
+        ratePerMin?: number | null;
+        ratePerHr?: number | null;
+      } = { tableId: row.id };
+
+      if (includeAllRows || row.dirtyName) {
+        patch.name = cleanName;
+      }
+      if (row.dirtyRate || (includeAllRows && row.hasCustomRate)) {
+        const rpm = parseNonNegativeNumber(row.ratePerMinStr);
+        if (rpm === null) {
+          return {
+            error: `Please enter a valid non-negative rate for ${cleanName}.`,
+            updates: [],
+          };
+        }
+        const roundedRpm = Math.round(rpm * 100) / 100;
+        const roundedRph = Math.round(roundedRpm * 60 * 100) / 100;
+        patch.customRatePerMinutePaisa = rupeesToPaisa(roundedRpm);
+        patch.ratePerMin = roundedRpm;
+        patch.ratePerHr = roundedRph;
+      }
+      updates.push(patch);
+    }
+
+    return { updates };
+  }
+
   async function saveGeneralSettings() {
+    const parsedCount = Number.parseInt(tableCountStr.trim(), 10);
+    if (!Number.isFinite(parsedCount) || parsedCount < 1 || parsedCount > 30) {
+      notify("err", "Please enter a valid number of tables between 1 and 30.");
+      return;
+    }
+
+    const parsedDefaultRpm = parseNonNegativeNumber(ratePerMinRs);
+    if (parsedDefaultRpm === null) {
+      notify("err", "Please enter a valid default rate per minute.");
+      return;
+    }
+
+    const { error: tableErr, updates: dirtyTableUpdates } = buildValidatedDirtyTableUpdates(false);
+    if (tableErr) {
+      notify("err", tableErr);
+      return;
+    }
+
     setSaving(true);
     try {
       const res = await fetch("/api/vault", {
@@ -279,8 +492,9 @@ export const VaultDrawer = React.memo(function VaultDrawer({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           clubName: clubName.trim() || config?.clubName || "My Snooker Club",
-          activeTableCount: Math.min(30, Math.max(1, Number(activeTableCount) || 5)),
-          ratePerMinutePaisa: rupeesToPaisa(Math.max(0, Number(ratePerMinRs) || 0)),
+          activeTableCount: parsedCount,
+          ratePerMinutePaisa: rupeesToPaisa(parsedDefaultRpm),
+          ...(dirtyTableUpdates.length > 0 ? { tables: dirtyTableUpdates } : {}),
         }),
       });
       const json = await res.json();
@@ -288,11 +502,123 @@ export const VaultDrawer = React.memo(function VaultDrawer({
         notify("err", json.error || "Could not save Vault settings");
         return;
       }
-      notify("ok", "Club profile, rates & unique table QRs saved!");
-      await loadVault();
+      if (json.config && Array.isArray(json.tables)) {
+        setConfig(json.config);
+        hydrateForms(json.config, json.tables);
+      }
+      notify("ok", "Club profile, default rates & table settings saved!");
+      await loadVault(true, true);
       onChanged();
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function saveTableGridSettings() {
+    const hasAnyDirty = tableDrafts.some((r) => r.dirtyName || r.dirtyRate);
+    const { error: tableErr, updates } = buildValidatedDirtyTableUpdates(!hasAnyDirty);
+    if (tableErr) {
+      notify("err", tableErr);
+      return;
+    }
+
+    // Check if top default controls also have unsaved edits; if so, save both together
+    const parsedCount = Number.parseInt(tableCountStr.trim(), 10);
+    const parsedDefaultRpm = parseNonNegativeNumber(ratePerMinRs);
+    const topModified =
+      Boolean(config) &&
+      (clubName.trim() !== config!.clubName ||
+        (Number.isFinite(parsedCount) && parsedCount !== config!.activeTableCount) ||
+        (parsedDefaultRpm !== null && rupeesToPaisa(parsedDefaultRpm) !== config!.ratePerMinutePaisa));
+
+    if (topModified) {
+      await saveGeneralSettings();
+      return;
+    }
+
+    if (updates.length === 0) {
+      notify("ok", "All table names & rates are already up to date.");
+      return;
+    }
+
+    setSavingTables(true);
+    try {
+      const res = await fetch("/api/vault/table", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tables: updates }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        notify("err", json.error || "Could not save table names & rates");
+        return;
+      }
+      notify("ok", "Custom table names & rates saved to Cloud Firestore!");
+      await loadVault(true, true);
+      onChanged();
+    } finally {
+      setSavingTables(false);
+    }
+  }
+
+  async function handleApplyDefaultRateToAll() {
+    const parsedDefaultRpm = parseNonNegativeNumber(ratePerMinRs);
+    if (parsedDefaultRpm === null) {
+      notify("err", "Please enter a valid default rate per minute first.");
+      return;
+    }
+    const defaultRpmPaisa = rupeesToPaisa(parsedDefaultRpm);
+    const defaultMinStr = formatRateInput(parsedDefaultRpm);
+    const defaultHrStr = formatRateInput(parsedDefaultRpm * 60);
+
+    // Preserve any unsaved custom table names while resetting all rates to default
+    const dirtyNameUpdates = tableDrafts
+      .filter((row) => row.dirtyName)
+      .map((row) => ({
+        tableId: row.id,
+        name: row.name.trim() || `Table ${row.tableNumber}`,
+      }));
+
+    // Instant UI update in the grid
+    setTableDrafts((prev) =>
+      prev.map((row) => ({
+        ...row,
+        ratePerMinStr: defaultMinStr,
+        ratePerHrStr: defaultHrStr,
+        hasCustomRate: false,
+        dirtyRate: false,
+      }))
+    );
+
+    setApplyingAllRates(true);
+    try {
+      const res = await fetch("/api/vault", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ratePerMinutePaisa: defaultRpmPaisa,
+          applyDefaultRateToAll: true,
+          ...(dirtyNameUpdates.length > 0 ? { tables: dirtyNameUpdates } : {}),
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        notify("err", json.error || "Could not apply default rate to all tables");
+        await loadVault(true, true);
+        return;
+      }
+      if (json.config && Array.isArray(json.tables)) {
+        setConfig(json.config);
+        hydrateForms(json.config, json.tables);
+      }
+      notify(
+        "ok",
+        `Applied default rate (${formatNpr(defaultRpmPaisa)}/min • ${formatNpr(defaultRpmPaisa * 60)}/hr) to all tables!`
+      );
+      await loadVault(true, true);
+      onChanged();
+    } finally {
+      setApplyingAllRates(false);
     }
   }
 
@@ -491,69 +817,201 @@ export const VaultDrawer = React.memo(function VaultDrawer({
           ) : loading ? (
             <div className="py-12 text-center text-slate-400">Loading Vault...</div>
           ) : tab === "pricing" ? (
-            <div className="rounded-2xl border border-slate-800 bg-slate-950/60 p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-sm font-semibold text-white">Club Profile &amp; Pay-As-You-Go Rates</h3>
-                <ThemeSwitcher />
+            <div className="space-y-5">
+              {/* Top Default Controls */}
+              <div className="rounded-2xl border border-slate-800 bg-slate-950/60 p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-semibold text-white">Club Profile &amp; Default Rates</h3>
+                  <ThemeSwitcher />
+                </div>
+
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div>
+                    <Label htmlFor="vaultClubName">Snooker House / Club Name</Label>
+                    <Input
+                      id="vaultClubName"
+                      type="text"
+                      value={clubName}
+                      onChange={(e) => handleClubNameChange(e.target.value)}
+                      placeholder="e.g. Himalayan Snooker House"
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="vaultTableCount">Number of Tables (1–30)</Label>
+                    <Input
+                      id="vaultTableCount"
+                      type="text"
+                      inputMode="numeric"
+                      value={tableCountStr}
+                      onChange={(e) => handleTableCountChange(e.target.value)}
+                      placeholder="e.g. 5"
+                      className="font-mono text-base"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div>
+                    <Label htmlFor="vaultRateMin">Default Rate per Minute (NPR/min)</Label>
+                    <Input
+                      id="vaultRateMin"
+                      type="text"
+                      inputMode="decimal"
+                      value={ratePerMinRs}
+                      onChange={(e) => handlePerMinuteChange(e.target.value)}
+                      placeholder="e.g. 4"
+                      className="font-mono text-base text-emerald-300"
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="vaultRateHr">Default Rate per Hour (NPR/hr) — Auto-Linked</Label>
+                    <Input
+                      id="vaultRateHr"
+                      type="text"
+                      inputMode="decimal"
+                      value={ratePerHrRs}
+                      onChange={(e) => handlePerHourChange(e.target.value)}
+                      placeholder="e.g. 240"
+                      className="font-mono text-base text-sky-300"
+                    />
+                  </div>
+                </div>
+
+                <p className="text-xs text-slate-400">
+                  Zero minimum charge: default pay-as-you-go rate is{" "}
+                  <strong className="text-slate-200">
+                    {formatNpr(rupeesToPaisa(parseNonNegativeNumber(ratePerMinRs) ?? 0))}/min
+                  </strong>
+                  . Increasing tables keeps existing custom table names &amp; rates intact and appends new tables using the default rate.
+                </p>
+
+                <Button onClick={saveGeneralSettings} disabled={saving || savingTables || applyingAllRates} className="w-full sm:w-auto">
+                  <Save className="h-4 w-4" /> {saving ? "Saving..." : "Save / Apply"}
+                </Button>
               </div>
 
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div>
-                  <Label htmlFor="vaultClubName">Snooker House / Club Name</Label>
-                  <Input
-                    id="vaultClubName"
-                    value={clubName}
-                    onChange={(e) => setClubName(e.target.value)}
-                    placeholder="e.g. Himalayan Snooker House"
-                  />
-                </div>
-                <div>
-                  <Label htmlFor="vaultTableCount">Number of Tables (1–30)</Label>
-                  <Input
-                    id="vaultTableCount"
-                    type="number"
-                    min={1}
-                    max={30}
-                    value={activeTableCount}
-                    onChange={(e) => setActiveTableCount(Number(e.target.value))}
-                  />
-                </div>
-              </div>
+              {/* Editable Per-Table Name & Rate Grid */}
+              {tableDrafts.length > 0 && (
+                <div className="rounded-2xl border border-slate-800 bg-slate-950/60 p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                        <Table2 className="h-4 w-4 text-emerald-400" />
+                        Per-Table Names &amp; Rates ({tableDrafts.length})
+                      </h3>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        Customize any table&apos;s name or rate below. Editing /min or /hr syncs the other automatically.
+                      </p>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={handleApplyDefaultRateToAll}
+                      disabled={applyingAllRates || saving || savingTables}
+                      title="Reset every table's rate to the top Default Rate (preserves custom table names)"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5 text-emerald-400" />
+                      {applyingAllRates ? "Applying..." : "Apply Default Rate to All"}
+                    </Button>
+                  </div>
 
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div>
-                  <Label htmlFor="vaultRateMin">Rate per Minute (Rs./min)</Label>
-                  <Input
-                    id="vaultRateMin"
-                    type="number"
-                    step="0.5"
-                    min={0}
-                    value={ratePerMinRs}
-                    onChange={(e) => handlePerMinuteChange(e.target.value)}
-                    className="font-mono text-base text-emerald-300"
-                  />
-                </div>
-                <div>
-                  <Label htmlFor="vaultRateHr">Rate per Hour (Rs./hr) — Auto-Synced</Label>
-                  <Input
-                    id="vaultRateHr"
-                    type="number"
-                    step="10"
-                    min={0}
-                    value={ratePerHrRs}
-                    onChange={(e) => handlePerHourChange(e.target.value)}
-                    className="font-mono text-base text-sky-300"
-                  />
-                </div>
-              </div>
+                  <div className="space-y-3">
+                    {tableDrafts.map((row) => (
+                      <div
+                        key={row.id}
+                        className={`rounded-xl border p-3.5 space-y-2.5 transition-colors ${
+                          row.dirtyName || row.dirtyRate
+                            ? "border-emerald-500/45 bg-emerald-500/5"
+                            : "border-slate-800 bg-slate-900/60"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="flex h-6 min-w-[1.75rem] items-center justify-center rounded-md bg-slate-800 px-1.5 font-mono text-xs font-bold text-emerald-400">
+                              #{row.tableNumber}
+                            </span>
+                            <span className="text-[11px] font-mono text-slate-500">{row.tableCode}</span>
+                          </div>
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                              row.hasCustomRate
+                                ? "border-amber-500/35 bg-amber-500/15 text-amber-300"
+                                : "border-slate-700 bg-slate-900 text-slate-400"
+                            }`}
+                          >
+                            {row.hasCustomRate ? "Custom Rate" : "Default Rate"}
+                          </span>
+                        </div>
 
-              <p className="text-xs text-slate-400">
-                Zero minimum charge: players are billed strictly pay-as-you-go ({formatNpr(rupeesToPaisa(Number(ratePerMinRs) || 0))}/min). Changing table count automatically creates unique scannable QR codes for every table in the Table QRs tab.
-              </p>
+                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
+                          <div className="sm:col-span-6">
+                            <Label htmlFor={`vaultTableName-${row.tableNumber}`} className="text-[11px]">
+                              Table Name
+                            </Label>
+                            <Input
+                              id={`vaultTableName-${row.tableNumber}`}
+                              type="text"
+                              value={row.name}
+                              onChange={(e) => handleTableNameChange(row.id, e.target.value)}
+                              placeholder={`Table ${row.tableNumber}`}
+                              aria-label={`Table ${row.tableNumber} Name`}
+                              className="h-9 text-sm"
+                            />
+                          </div>
 
-              <Button onClick={saveGeneralSettings} disabled={saving} className="w-full sm:w-auto">
-                <Save className="h-4 w-4" /> {saving ? "Saving..." : "Save Profile, Rates & Tables"}
-              </Button>
+                          <div className="sm:col-span-3">
+                            <Label htmlFor={`vaultTableRateMin-${row.tableNumber}`} className="text-[11px]">
+                              Rate / min (NPR)
+                            </Label>
+                            <Input
+                              id={`vaultTableRateMin-${row.tableNumber}`}
+                              type="text"
+                              inputMode="decimal"
+                              value={row.ratePerMinStr}
+                              onChange={(e) => handleTableRateMinChange(row.id, e.target.value)}
+                              placeholder={ratePerMinRs || "4"}
+                              aria-label={`Table ${row.tableNumber} Rate per Minute`}
+                              className="h-9 font-mono text-sm text-emerald-300"
+                            />
+                          </div>
+
+                          <div className="sm:col-span-3">
+                            <Label htmlFor={`vaultTableRateHr-${row.tableNumber}`} className="text-[11px]">
+                              Rate / hr (NPR)
+                            </Label>
+                            <Input
+                              id={`vaultTableRateHr-${row.tableNumber}`}
+                              type="text"
+                              inputMode="decimal"
+                              value={row.ratePerHrStr}
+                              onChange={(e) => handleTableRateHrChange(row.id, e.target.value)}
+                              placeholder={ratePerHrRs || "240"}
+                              aria-label={`Table ${row.tableNumber} Rate per Hour`}
+                              className="h-9 font-mono text-sm text-sky-300"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <span className="text-[11px] text-slate-400">
+                      {tableDrafts.some((r) => r.dirtyName || r.dirtyRate)
+                        ? "You have unsaved table edits."
+                        : "All table names and rates are saved."}
+                    </span>
+                    <Button
+                      onClick={saveTableGridSettings}
+                      disabled={savingTables || saving || applyingAllRates}
+                      className="w-full sm:w-auto"
+                    >
+                      <Save className="h-4 w-4" />
+                      {savingTables ? "Saving Tables..." : "Save Table Names & Rates"}
+                    </Button>
+                  </div>
+                </div>
+              )}
             </div>
           ) : tab === "qrs" ? (
             loadingTables && tables.length === 0 ? (

@@ -607,11 +607,12 @@ export function ManagerBoard({
           visibleDocs.length !== curr.tables.length ||
           visibleDocs.some((d) => {
             const existing = curr.tables.find((t) => t.id === String(d.id || ""));
+            const docCustomRate =
+              typeof d.customRatePerMinutePaisa === "number" ? d.customRatePerMinutePaisa : null;
             return (
               !existing ||
               (typeof d.name === "string" && d.name !== existing.name) ||
-              (typeof d.customRatePerMinutePaisa === "number" &&
-                d.customRatePerMinutePaisa !== existing.customRatePerMinutePaisa)
+              docCustomRate !== existing.customRatePerMinutePaisa
             );
           });
         if (structureChanged) {
@@ -664,6 +665,9 @@ export function ManagerBoard({
         } else if (parsed.type === "payment_settled") {
           pushToastRef.current(parsed.message || "Payment confirmed!", "emerald");
           if (!firestoreActive) void loadOverviewRef.current();
+          return;
+        } else if (parsed.type === "vault_updated" || parsed.type === "table_updated") {
+          void loadOverviewRef.current();
           return;
         }
       } catch {
@@ -745,6 +749,10 @@ export function ManagerBoard({
                   activeSession: {
                     ...t.activeSession,
                     id: json.session.id,
+                    ratePerMinutePaisa:
+                      typeof json.session.ratePerMinutePaisa === "number"
+                        ? json.session.ratePerMinutePaisa
+                        : t.activeSession.ratePerMinutePaisa,
                     startedAt: json.session.startedAt,
                     startedAtMs: json.session.startedAtMs ?? new Date(json.session.startedAt).getTime(),
                   },
@@ -1340,15 +1348,23 @@ export function ManagerBoard({
             </Card>
 
             <Card className="p-4">
-              <div className="text-xs text-slate-400">Pay-As-You-Go Rate</div>
+              <div className="text-xs text-slate-400">Default Rate</div>
               <div className="mt-1 flex items-baseline gap-2">
                 <span className="text-2xl font-bold text-white tabular-nums">
                   {formatNpr(data.config.ratePerMinutePaisa)}
                 </span>
                 <span className="text-xs text-slate-400">
-                  / min ({formatNpr(data.config.hourlyRatePaisa)}/hr • No min fee)
+                  / min ({formatNpr(data.config.hourlyRatePaisa)}/hr)
                 </span>
               </div>
+              {(() => {
+                const customCount = data.tables.filter((t) => t.customRatePerMinutePaisa !== null).length;
+                return customCount > 0 ? (
+                  <div className="text-[11px] text-amber-300/90 mt-0.5">
+                    {customCount} {customCount === 1 ? "table has" : "tables have"} custom rate
+                  </div>
+                ) : null;
+              })()}
             </Card>
           </div>
         )}
@@ -1420,6 +1436,7 @@ export function ManagerBoard({
         open={vaultOpen}
         initialTab={vaultInitialTab}
         initialConfig={data.config}
+        initialTables={data.tables}
         onClose={handleCloseVault}
         onChanged={handleVaultChanged}
         onQrPatch={handleVaultQrPatch}
@@ -1508,7 +1525,10 @@ export function ManagerBoard({
                   <div className="text-xs text-slate-300 pt-1">
                     Total Time:{" "}
                     <strong>{formatDurationReadable(settleModal.table.activeSession.durationSeconds)}</strong> •{" "}
-                    {settleModal.table.activeSession.playerCount} players
+                    {settleModal.table.activeSession.playerCount} players •{" "}
+                    <span className="text-emerald-300 font-semibold">
+                      {formatNpr(settleModal.table.activeSession.ratePerMinutePaisa)}/min
+                    </span>
                   </div>
                 </div>
 

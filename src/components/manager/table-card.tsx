@@ -78,8 +78,15 @@ export const TableCard = React.memo(function TableCard({
                 {t.name}
               </h3>
             </div>
-            <p className="text-xs text-slate-400 mt-1">
-              {formatNpr(t.effectiveRatePerMinutePaisa)}/min • {formatNpr(t.effectiveHourlyRatePaisa)}/hr
+            <p className="text-xs text-slate-400 mt-1 flex flex-wrap items-center gap-1.5">
+              <span>
+                {formatNpr(t.effectiveRatePerMinutePaisa)}/min • {formatNpr(t.effectiveHourlyRatePaisa)}/hr
+              </span>
+              {t.customRatePerMinutePaisa !== null && (
+                <span className="rounded-full border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-amber-300">
+                  Custom
+                </span>
+              )}
             </p>
           </div>
           {hasEndRequest ? (

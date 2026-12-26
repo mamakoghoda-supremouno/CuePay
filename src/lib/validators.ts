@@ -166,6 +166,22 @@ export const themeSchema = z.object({
   theme: z.enum(["dark", "gray", "light"]),
 });
 
+export const tableConfigSchema = z.object({
+  tableId: z.string().min(1),
+  name: z.string().trim().min(1).max(60).optional(),
+  customRatePerMinutePaisa: z.number().int().min(0).max(500_000).nullable().optional(),
+  ratePerMin: z.number().min(0).max(5_000).nullable().optional(),
+  ratePerHr: z.number().min(0).max(300_000).nullable().optional(),
+  customQrImage: z.string().max(4_000_000).nullable().optional(),
+});
+
+export const tableBatchConfigSchema = z.union([
+  tableConfigSchema,
+  z.object({
+    tables: z.array(tableConfigSchema).min(1).max(30),
+  }),
+]);
+
 export const vaultConfigSchema = z.object({
   clubName: z.string().trim().min(2, "Club name must be at least 2 characters").max(100).optional(),
   activeTableCount: z.number().int().min(1).max(30).optional(),
@@ -174,11 +190,17 @@ export const vaultConfigSchema = z.object({
   khaltiQrImage: z.string().max(4_000_000).nullable().optional(),
   bankQrImage: z.string().max(4_000_000).nullable().optional(),
   theme: z.enum(["dark", "gray", "light"]).optional(),
-});
-
-export const tableConfigSchema = z.object({
-  tableId: z.string().min(1),
-  name: z.string().trim().min(1).max(60).optional(),
-  customRatePerMinutePaisa: z.number().int().min(0).max(500_000).nullable().optional(),
-  customQrImage: z.string().max(4_000_000).nullable().optional(),
+  applyDefaultRateToAll: z.boolean().optional(),
+  tables: z
+    .array(
+      z.object({
+        tableId: z.string().min(1),
+        name: z.string().trim().min(1).max(60).optional(),
+        customRatePerMinutePaisa: z.number().int().min(0).max(500_000).nullable().optional(),
+        ratePerMin: z.number().min(0).max(5_000).nullable().optional(),
+        ratePerHr: z.number().min(0).max(300_000).nullable().optional(),
+      })
+    )
+    .max(30)
+    .optional(),
 });

@@ -1,8 +1,8 @@
 import { getClubConfig, getStore, newId } from "@/lib/db";
-import { calculatePayAsYouGoBill, perMinuteToHourlyPaisa } from "@/lib/billing";
+import { calculatePayAsYouGoBill, hourlyToPerMinutePaisa, perMinuteToHourlyPaisa } from "@/lib/billing";
 import { randomToken, sha256 } from "@/lib/crypto";
 import { emitHouseEvent } from "@/lib/realtime";
-import { formatNepalDate } from "@/lib/money";
+import { formatNepalDate, rupeesToPaisa } from "@/lib/money";
 import { getServerAppBaseUrl } from "@/lib/server-url";
 import { slugify } from "@/lib/utils";
 import type {
@@ -606,6 +606,34 @@ export async function updateClubThemeMode(clubId: string, theme: ThemeMode): Pro
   return cfg;
 }
 
+export interface TableConfigUpdateInput {
+  tableId: string;
+  name?: string;
+  customRatePerMinutePaisa?: number | null;
+  ratePerMin?: number | null;
+  ratePerHr?: number | null;
+  customQrImage?: string | null;
+}
+
+function resolveCustomRatePaisa(input: {
+  customRatePerMinutePaisa?: number | null;
+  ratePerMin?: number | null;
+  ratePerHr?: number | null;
+}): number | null | undefined {
+  if (input.customRatePerMinutePaisa !== undefined) {
+    return input.customRatePerMinutePaisa;
+  }
+  if (input.ratePerMin !== undefined) {
+    return input.ratePerMin === null ? null : rupeesToPaisa(Math.max(0, input.ratePerMin));
+  }
+  if (input.ratePerHr !== undefined) {
+    return input.ratePerHr === null
+      ? null
+      : hourlyToPerMinutePaisa(rupeesToPaisa(Math.max(0, input.ratePerHr)));
+  }
+  return undefined;
+}
+
 export async function updateVaultSettings(
   clubId: string,
   input: {
@@ -616,6 +644,8 @@ export async function updateVaultSettings(
     khaltiQrImage?: string | null;
     bankQrImage?: string | null;
     theme?: ThemeMode;
+    applyDefaultRateToAll?: boolean;
+    tables?: TableConfigUpdateInput[];
   }
 ): Promise<HouseConfig> {
   const store = getStore();
@@ -658,29 +688,87 @@ export async function updateVaultSettings(
     await Promise.all(postOps);
   }
 
+  // Apply per-table custom names/rates and/or reset all tables to club default rate
+  if (input.applyDefaultRateToAll || (input.tables && input.tables.length > 0)) {
+    const clubTables = await store.listClubTables(clubId, true);
+    const byIdOrCode = new Map<string, SnookerTable>();
+    for (const t of clubTables) {
+      byIdOrCode.set(t.id, t);
+      byIdOrCode.set(t.tableCode, t);
+    }
+
+    const patchByTableId = new Map<string, { table: SnookerTable; name?: string; customRate?: number | null }>();
+
+    if (input.applyDefaultRateToAll) {
+      for (const t of clubTables) {
+        if (t.customRatePerMinutePaisa !== null) {
+          patchByTableId.set(t.id, { table: t, customRate: null });
+        }
+      }
+    }
+
+    if (input.tables && input.tables.length > 0) {
+      for (const item of input.tables) {
+        const target = byIdOrCode.get(item.tableId);
+        if (!target) continue;
+        const prev = patchByTableId.get(target.id) ?? { table: target };
+        const trimmedName = item.name?.trim();
+        if (trimmedName) {
+          prev.name = trimmedName;
+        }
+        if (!input.applyDefaultRateToAll) {
+          const resolvedRate = resolveCustomRatePaisa(item);
+          if (resolvedRate !== undefined) {
+            prev.customRate = resolvedRate;
+          }
+        }
+        patchByTableId.set(target.id, prev);
+      }
+    }
+
+    if (patchByTableId.size > 0) {
+      await Promise.all(
+        Array.from(patchByTableId.values()).map(({ table, name, customRate }) =>
+          store.updateTable(
+            clubId,
+            table.id,
+            {
+              name,
+              customRatePerMinutePaisa: customRate,
+            },
+            undefined,
+            table
+          )
+        )
+      );
+    }
+  }
+
   emitHouseEvent("vault_updated", { clubId, message: "Vault settings updated" });
   return updated;
 }
 
 export async function updateTableConfig(
   clubId: string,
-  input: {
-    tableId: string;
-    name?: string;
-    customRatePerMinutePaisa?: number | null;
-    customQrImage?: string | null;
-  }
+  input: TableConfigUpdateInput
 ): Promise<SnookerTable> {
   const store = getStore();
   const existing = await store.getTable(clubId, input.tableId);
   if (!existing) {
     throw new HouseEngineError("Table not found in your club", 404, "TABLE_NOT_FOUND");
   }
-  const updated = await store.updateTable(clubId, existing.id, {
-    name: input.name?.trim() || undefined,
-    customRatePerMinutePaisa: input.customRatePerMinutePaisa,
-    customQrImage: input.customQrImage,
-  });
+  const resolvedRate = resolveCustomRatePaisa(input);
+  const updated = await store.updateTable(
+    clubId,
+    existing.id,
+    {
+      name: input.name?.trim() || undefined,
+      customRatePerMinutePaisa: resolvedRate,
+      customQrImage: input.customQrImage,
+    },
+    undefined,
+    existing
+  );
 
   emitHouseEvent("table_updated", {
     clubId,
@@ -690,6 +778,45 @@ export async function updateTableConfig(
   });
 
   return updated;
+}
+
+export async function updateTablesBatchConfig(
+  clubId: string,
+  items: TableConfigUpdateInput[]
+): Promise<SnookerTable[]> {
+  const store = getStore();
+  const clubTables = await store.listClubTables(clubId, true);
+  const byIdOrCode = new Map<string, SnookerTable>();
+  for (const t of clubTables) {
+    byIdOrCode.set(t.id, t);
+    byIdOrCode.set(t.tableCode, t);
+  }
+
+  const updates: Promise<SnookerTable>[] = [];
+  for (const item of items) {
+    const existing = byIdOrCode.get(item.tableId);
+    if (!existing) {
+      throw new HouseEngineError(`Table not found in your club: ${item.tableId}`, 404, "TABLE_NOT_FOUND");
+    }
+    const resolvedRate = resolveCustomRatePaisa(item);
+    updates.push(
+      store.updateTable(
+        clubId,
+        existing.id,
+        {
+          name: item.name?.trim() || undefined,
+          customRatePerMinutePaisa: resolvedRate,
+          customQrImage: item.customQrImage,
+        },
+        undefined,
+        existing
+      )
+    );
+  }
+
+  const updatedTables = await Promise.all(updates);
+  emitHouseEvent("vault_updated", { clubId, message: "Table names & rates updated" });
+  return updatedTables;
 }
 
 // ============================================================

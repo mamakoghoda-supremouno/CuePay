@@ -14,6 +14,7 @@ import { getFirestoreDb, syncApprovedClubToFirestore, syncSessionToFirestore, sy
 import { perMinuteToHourlyPaisa } from "@/lib/billing";
 import { hashPassword } from "@/lib/crypto";
 import { PLATFORM_OWNER_EMAIL, PLATFORM_OWNER_NAME } from "@/lib/db/sqlite";
+import { paisaToRupees, rupeesToPaisa } from "@/lib/money";
 import type {
   AccountRole,
   AccountStatus,
@@ -156,6 +157,12 @@ function mapClubDoc(raw: Record<string, unknown>): HouseConfig {
 }
 
 function mapTableDoc(raw: Record<string, unknown>): SnookerTable {
+  let customRatePerMinutePaisa: number | null = null;
+  if (raw.customRatePerMinutePaisa !== null && raw.customRatePerMinutePaisa !== undefined) {
+    customRatePerMinutePaisa = Number(raw.customRatePerMinutePaisa);
+  } else if (typeof raw.ratePerMin === "number" && Number.isFinite(raw.ratePerMin)) {
+    customRatePerMinutePaisa = rupeesToPaisa(raw.ratePerMin);
+  }
   return {
     id: String(raw.id),
     clubId: String(raw.clubId),
@@ -164,10 +171,7 @@ function mapTableDoc(raw: Record<string, unknown>): SnookerTable {
     name: String(raw.name),
     status: (raw.status as SnookerTable["status"]) || "available",
     isVisible: raw.isVisible === undefined ? true : Boolean(raw.isVisible),
-    customRatePerMinutePaisa:
-      raw.customRatePerMinutePaisa !== null && raw.customRatePerMinutePaisa !== undefined
-        ? Number(raw.customRatePerMinutePaisa)
-        : null,
+    customRatePerMinutePaisa,
     customQrImage: raw.customQrImage ? String(raw.customQrImage) : null,
     updatedAt: String(raw.updatedAt || new Date().toISOString()),
   };
@@ -515,6 +519,8 @@ export const firestoreStore: DataStore = {
       tableWrites.push(
         setDoc(doc(db, "clubs", id, "tables", tableId), {
           ...tbl,
+          ratePerMin: null,
+          ratePerHr: null,
           endRequestedAt: null,
           activeSessionId: null,
         })
@@ -621,6 +627,14 @@ export const firestoreStore: DataStore = {
     if (patch.isVisible !== undefined) updates.isVisible = patch.isVisible;
     if (patch.customRatePerMinutePaisa !== undefined) {
       updates.customRatePerMinutePaisa = patch.customRatePerMinutePaisa;
+      updates.ratePerMin =
+        patch.customRatePerMinutePaisa !== null
+          ? paisaToRupees(patch.customRatePerMinutePaisa)
+          : null;
+      updates.ratePerHr =
+        patch.customRatePerMinutePaisa !== null
+          ? paisaToRupees(perMinuteToHourlyPaisa(patch.customRatePerMinutePaisa))
+          : null;
     }
     if (patch.customQrImage !== undefined) updates.customQrImage = patch.customQrImage;
     if (syncExtra?.endRequestedAt !== undefined) updates.endRequestedAt = syncExtra.endRequestedAt;

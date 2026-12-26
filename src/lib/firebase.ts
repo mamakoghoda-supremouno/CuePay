@@ -9,6 +9,8 @@ import {
   type Firestore,
   type Unsubscribe,
 } from "firebase/firestore";
+import { perMinuteToHourlyPaisa } from "@/lib/billing";
+import { paisaToRupees } from "@/lib/money";
 import type { HouseAccount, SnookerTable, SubscriptionTier, TableSession } from "@/lib/types";
 
 export interface FirebasePublicConfig {
@@ -41,25 +43,23 @@ export function isFirebaseConfigured(): boolean {
   return Boolean(cfg.apiKey && cfg.projectId && cfg.appId);
 }
 
-const globalForFirebase = globalThis as typeof globalThis & {
-  __cuepayFirebaseApp?: FirebaseApp | null;
-  __cuepayFirestoreDb?: Firestore | null;
-};
+let cachedFirebaseApp: FirebaseApp | null = null;
+let cachedFirestoreDb: Firestore | null = null;
 
 export function getFirebaseApp(): FirebaseApp | null {
   if (!isFirebaseConfigured()) return null;
-  if (globalForFirebase.__cuepayFirebaseApp) return globalForFirebase.__cuepayFirebaseApp;
-  globalForFirebase.__cuepayFirebaseApp =
+  if (cachedFirebaseApp) return cachedFirebaseApp;
+  cachedFirebaseApp =
     getApps().length > 0 ? getApp() : initializeApp(getFirebasePublicConfig());
-  return globalForFirebase.__cuepayFirebaseApp;
+  return cachedFirebaseApp;
 }
 
 export function getFirestoreDb(): Firestore | null {
   const app = getFirebaseApp();
   if (!app) return null;
-  if (globalForFirebase.__cuepayFirestoreDb) return globalForFirebase.__cuepayFirestoreDb;
-  globalForFirebase.__cuepayFirestoreDb = getFirestore(app);
-  return globalForFirebase.__cuepayFirestoreDb;
+  if (cachedFirestoreDb) return cachedFirestoreDb;
+  cachedFirestoreDb = getFirestore(app);
+  return cachedFirestoreDb;
 }
 
 function emailDocKey(email: string): string {
@@ -158,6 +158,14 @@ export async function syncTableToFirestore(
         status: table.status,
         isVisible: table.isVisible,
         customRatePerMinutePaisa: table.customRatePerMinutePaisa,
+        ratePerMin:
+          table.customRatePerMinutePaisa !== null
+            ? paisaToRupees(table.customRatePerMinutePaisa)
+            : null,
+        ratePerHr:
+          table.customRatePerMinutePaisa !== null
+            ? paisaToRupees(perMinuteToHourlyPaisa(table.customRatePerMinutePaisa))
+            : null,
         endRequestedAt: extra?.endRequestedAt ?? null,
         activeSessionId: extra?.activeSessionId ?? null,
         updatedAt: new Date().toISOString(),
