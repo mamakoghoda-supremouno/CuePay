@@ -1,4 +1,5 @@
 export type TableLiveStatus = "available" | "active" | "awaiting_payment";
+export type TableMode = "snooker" | "pool";
 export type SessionLiveStatus = "active" | "awaiting_payment" | "paid";
 export type SettlementMethod = "khalti" | "esewa" | "bank_qr" | "qr" | "cash";
 export type ThemeMode = "dark" | "gray" | "light";
@@ -6,6 +7,16 @@ export type AccountRole = "platform_owner" | "manager" | "waiter";
 export type AccountStatus = "pending" | "pending_verification" | "active" | "suspended";
 export type SubscriptionTier = "none" | "trial" | "paid";
 export type OtpPurpose = "manager_login" | "owner_login";
+
+export interface MenuBillItem {
+  id: string;
+  name: string;
+  qty: number;
+  /** Unit price in integer paisa (100 paisa = Rs. 1) */
+  ratePaisa: number;
+  /** Auto-calculated qty * ratePaisa in integer paisa */
+  amountPaisa: number;
+}
 
 export interface HouseAccount {
   id: string;
@@ -45,6 +56,8 @@ export interface HouseConfig extends ClubPaymentQrs {
   ratePerMinutePaisa: number;
   /** Derived hourly rate (ratePerMinutePaisa * 60) */
   hourlyRatePaisa: number;
+  /** Default Pool table rate in paisa per frame (e.g. 5000 = Rs. 50/frame). */
+  ratePerFramePaisa: number;
   theme: ThemeMode;
   updatedAt: string;
 }
@@ -55,9 +68,11 @@ export interface SnookerTable {
   tableNumber: number;
   tableCode: string;
   name: string;
+  mode: TableMode;
   status: TableLiveStatus;
   isVisible: boolean;
   customRatePerMinutePaisa: number | null;
+  customRatePerFramePaisa: number | null;
   customQrImage: string | null;
   updatedAt: string;
 }
@@ -68,8 +83,15 @@ export interface TableSession {
   tableId: string;
   sessionTokenHash: string;
   status: SessionLiveStatus;
+  mode: TableMode;
+  sessionNumber: number;
   playerCount: number;
   ratePerMinutePaisa: number;
+  ratePerFramePaisa: number;
+  framesPlayed: number;
+  menuItems: MenuBillItem[];
+  menuSubtotalPaisa: number;
+  playFeePaisa: number | null;
   startedAt: string;
   /** Authoritative UTC server epoch milliseconds when the session started */
   startedAtMs: number;
@@ -88,13 +110,21 @@ export interface TableSession {
 export interface LiveTableCardData extends SnookerTable {
   effectiveRatePerMinutePaisa: number;
   effectiveHourlyRatePaisa: number;
+  effectiveRatePerFramePaisa: number;
   qrPath: string;
   qrFullUrl: string;
   activeSession: {
     id: string;
     status: SessionLiveStatus;
+    mode: TableMode;
+    sessionNumber: number;
     playerCount: number;
     ratePerMinutePaisa: number;
+    ratePerFramePaisa: number;
+    framesPlayed: number;
+    menuItems: MenuBillItem[];
+    menuSubtotalPaisa: number;
+    playCostPaisa: number;
     startedAt: string;
     startedAtMs: number;
     endRequestedAt: string | null;
@@ -110,7 +140,13 @@ export interface SettledBillRecord {
   tableId: string;
   tableNumber: number;
   tableName: string;
+  mode: TableMode;
+  sessionNumber: number;
   playerCount: number;
+  framesPlayed: number;
+  menuItems: MenuBillItem[];
+  menuSubtotalPaisa: number;
+  playFeePaisa: number;
   startedAt: string;
   endedAt: string | null;
   durationSeconds: number;

@@ -70,6 +70,8 @@ function useLiveElapsedSeconds(startedAtMs: number, active: boolean, frozenSecon
 export interface LiveTableTimerProps {
   startedAtMs: number;
   ratePerMinutePaisa: number;
+  menuSubtotalPaisa?: number;
+  menuItemCount?: number;
   isActive: boolean;
   frozenDurationSeconds?: number;
   frozenAmountPaisa?: number;
@@ -83,6 +85,8 @@ export interface LiveTableTimerProps {
 export const LiveTableTimer = React.memo(function LiveTableTimer({
   startedAtMs,
   ratePerMinutePaisa,
+  menuSubtotalPaisa = 0,
+  menuItemCount = 0,
   isActive,
   frozenDurationSeconds = 0,
   frozenAmountPaisa = 0,
@@ -90,26 +94,38 @@ export const LiveTableTimer = React.memo(function LiveTableTimer({
 }: LiveTableTimerProps) {
   const elapsedSec = useLiveElapsedSeconds(startedAtMs, isActive, frozenDurationSeconds);
 
-  const amountPaisa = isActive
+  const playAmountPaisa = isActive
     ? calculatePayAsYouGoBill({ ratePerMinutePaisa }, elapsedSec).totalPaisa
-    : frozenAmountPaisa;
+    : Math.max(0, frozenAmountPaisa - menuSubtotalPaisa);
+
+  const totalAmountPaisa = isActive ? playAmountPaisa + menuSubtotalPaisa : frozenAmountPaisa;
 
   return (
-    <div className="flex items-baseline justify-between gap-2">
-      <span
-        className={`font-mono font-bold tracking-tight text-white tabular-nums ${
-          tvMode ? "text-4xl" : "text-3xl"
-        }`}
-      >
-        {formatDurationHMS(elapsedSec)}
-      </span>
-      <span
-        className={`font-bold tabular-nums ${
-          isActive ? "text-emerald-400" : "text-amber-300"
-        } ${tvMode ? "text-3xl" : "text-2xl"}`}
-      >
-        {formatNpr(amountPaisa)}
-      </span>
+    <div className="space-y-1">
+      <div className="flex items-baseline justify-between gap-2">
+        <span
+          className={`font-mono font-bold tracking-tight text-white tabular-nums ${
+            tvMode ? "text-4xl" : "text-2xl sm:text-3xl"
+          }`}
+        >
+          {formatDurationHMS(elapsedSec)}
+        </span>
+        <span
+          className={`font-bold tabular-nums ${
+            isActive ? "text-emerald-400" : "text-amber-300"
+          } ${tvMode ? "text-3xl" : "text-xl sm:text-2xl"}`}
+        >
+          {formatNpr(totalAmountPaisa)}
+        </span>
+      </div>
+      {menuSubtotalPaisa > 0 && (
+        <div className="flex items-center justify-between text-[11px] text-slate-400 tabular-nums">
+          <span>Play: {formatNpr(playAmountPaisa)}</span>
+          <span className="text-amber-300 font-medium">
+            + Menu: {formatNpr(menuSubtotalPaisa)} ({menuItemCount})
+          </span>
+        </div>
+      )}
     </div>
   );
 });
@@ -117,6 +133,7 @@ export const LiveTableTimer = React.memo(function LiveTableTimer({
 export interface LiveSessionHeroProps {
   startedAtMs: number;
   ratePerMinutePaisa: number;
+  menuSubtotalPaisa?: number;
 }
 
 /**
@@ -125,9 +142,11 @@ export interface LiveSessionHeroProps {
 export const LiveSessionHero = React.memo(function LiveSessionHero({
   startedAtMs,
   ratePerMinutePaisa,
+  menuSubtotalPaisa = 0,
 }: LiveSessionHeroProps) {
   const elapsedSec = useLiveElapsedSeconds(startedAtMs, true);
   const bill = calculatePayAsYouGoBill({ ratePerMinutePaisa }, elapsedSec);
+  const grandTotal = bill.totalPaisa + menuSubtotalPaisa;
 
   return (
     <>
@@ -141,9 +160,12 @@ export const LiveSessionHero = React.memo(function LiveSessionHero({
       <div className="inline-flex flex-col items-center rounded-2xl border border-emerald-500/35 bg-slate-950/85 px-7 py-3.5">
         <span className="text-[11px] uppercase tracking-wider text-slate-400">Live Bill</span>
         <span className="text-4xl font-bold text-emerald-400 tabular-nums mt-0.5">
-          {formatNpr(bill.totalPaisa)}
+          {formatNpr(grandTotal)}
         </span>
-        <span className="text-[11px] text-slate-400 mt-0.5">{bill.breakdownText}</span>
+        <span className="text-[11px] text-slate-400 mt-0.5">
+          {bill.breakdownText}
+          {menuSubtotalPaisa > 0 ? ` • Menu ${formatNpr(menuSubtotalPaisa)}` : ""}
+        </span>
       </div>
     </>
   );
@@ -155,6 +177,7 @@ export const LiveSessionHero = React.memo(function LiveSessionHero({
 export const LiveSessionSummaryRow = React.memo(function LiveSessionSummaryRow({
   startedAtMs,
   ratePerMinutePaisa,
+  menuSubtotalPaisa = 0,
 }: LiveSessionHeroProps) {
   const elapsedSec = useLiveElapsedSeconds(startedAtMs, true);
   const bill = calculatePayAsYouGoBill({ ratePerMinutePaisa }, elapsedSec);
@@ -170,7 +193,7 @@ export const LiveSessionSummaryRow = React.memo(function LiveSessionSummaryRow({
       <div className="text-right">
         <div className="text-xs text-slate-400">Current Total</div>
         <div className="text-xl font-bold text-emerald-400 tabular-nums">
-          {formatNpr(bill.totalPaisa)}
+          {formatNpr(bill.totalPaisa + menuSubtotalPaisa)}
         </div>
       </div>
     </div>

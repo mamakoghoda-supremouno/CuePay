@@ -12,7 +12,12 @@ import {
   type Firestore,
 } from "firebase/firestore";
 import { getFirestoreDb, syncApprovedClubToFirestore, syncSessionToFirestore } from "@/lib/firebase";
-import { perMinuteToHourlyPaisa } from "@/lib/billing";
+import {
+  calculateMenuSubtotalPaisa,
+  DEFAULT_POOL_RATE_PER_FRAME_PAISA,
+  normalizeMenuItems,
+  perMinuteToHourlyPaisa,
+} from "@/lib/billing";
 import { hashPassword } from "@/lib/crypto";
 import { PLATFORM_OWNER_EMAIL, PLATFORM_OWNER_NAME } from "@/lib/db/sqlite";
 import { paisaToRupees, rupeesToPaisa } from "@/lib/money";
@@ -24,6 +29,7 @@ import type {
   OtpPurpose,
   SnookerTable,
   SubscriptionTier,
+  TableMode,
   TableSession,
   ThemeMode,
 } from "@/lib/types";
@@ -140,6 +146,7 @@ function stripPasswordHash(acc: StoredAccount): HouseAccount {
 
 function mapClubDoc(raw: Record<string, unknown>): HouseConfig {
   const rpm = Number(raw.ratePerMinutePaisa ?? 500);
+  const rpf = Number(raw.ratePerFramePaisa ?? DEFAULT_POOL_RATE_PER_FRAME_PAISA);
   const rawTheme = String(raw.theme || "dark");
   const theme: ThemeMode = rawTheme === "gray" || rawTheme === "light" ? rawTheme : "dark";
   return {
@@ -149,6 +156,7 @@ function mapClubDoc(raw: Record<string, unknown>): HouseConfig {
     activeTableCount: Number(raw.activeTableCount ?? 5),
     ratePerMinutePaisa: rpm,
     hourlyRatePaisa: perMinuteToHourlyPaisa(rpm),
+    ratePerFramePaisa: Number.isFinite(rpf) ? rpf : DEFAULT_POOL_RATE_PER_FRAME_PAISA,
     esewaQrImage: raw.esewaQrImage ? String(raw.esewaQrImage) : null,
     khaltiQrImage: raw.khaltiQrImage ? String(raw.khaltiQrImage) : null,
     bankQrImage: raw.bankQrImage ? String(raw.bankQrImage) : null,
@@ -164,15 +172,25 @@ function mapTableDoc(raw: Record<string, unknown>): SnookerTable {
   } else if (typeof raw.ratePerMin === "number" && Number.isFinite(raw.ratePerMin)) {
     customRatePerMinutePaisa = rupeesToPaisa(raw.ratePerMin);
   }
+  let customRatePerFramePaisa: number | null = null;
+  if (raw.customRatePerFramePaisa !== null && raw.customRatePerFramePaisa !== undefined) {
+    customRatePerFramePaisa = Number(raw.customRatePerFramePaisa);
+  } else if (typeof raw.ratePerFrame === "number" && Number.isFinite(raw.ratePerFrame)) {
+    customRatePerFramePaisa = rupeesToPaisa(raw.ratePerFrame);
+  }
+  const rawMode = String(raw.mode || "snooker");
+  const mode: TableMode = rawMode === "pool" ? "pool" : "snooker";
   return {
     id: String(raw.id),
     clubId: String(raw.clubId),
     tableNumber: Number(raw.tableNumber),
     tableCode: String(raw.tableCode || `table-${raw.tableNumber}`),
     name: String(raw.name),
+    mode,
     status: (raw.status as SnookerTable["status"]) || "available",
     isVisible: raw.isVisible === undefined ? true : Boolean(raw.isVisible),
     customRatePerMinutePaisa,
+    customRatePerFramePaisa,
     customQrImage: raw.customQrImage ? String(raw.customQrImage) : null,
     updatedAt: String(raw.updatedAt || new Date().toISOString()),
   };
@@ -184,14 +202,31 @@ function mapSessionDoc(raw: Record<string, unknown>): TableSession {
     typeof raw.startedAtMs === "number" && Number.isFinite(raw.startedAtMs)
       ? raw.startedAtMs
       : new Date(startedAt).getTime();
+  const rawMode = String(raw.mode || "snooker");
+  const mode: TableMode = rawMode === "pool" ? "pool" : "snooker";
+  const menuItems = Array.isArray(raw.menuItems)
+    ? normalizeMenuItems(raw.menuItems as Array<{ id?: string; name: string; qty: number; ratePaisa: number }>)
+    : [];
+  const menuSubtotalPaisa =
+    typeof raw.menuSubtotalPaisa === "number" && Number.isFinite(raw.menuSubtotalPaisa)
+      ? raw.menuSubtotalPaisa
+      : calculateMenuSubtotalPaisa(menuItems);
   return {
     id: String(raw.id),
     clubId: String(raw.clubId),
     tableId: String(raw.tableId),
     sessionTokenHash: String(raw.sessionTokenHash || ""),
     status: (raw.status as TableSession["status"]) || "active",
+    mode,
+    sessionNumber: Math.max(1, Number(raw.sessionNumber || 1)),
     playerCount: Number(raw.playerCount || 2),
     ratePerMinutePaisa: Number(raw.ratePerMinutePaisa || 500),
+    ratePerFramePaisa: Number(raw.ratePerFramePaisa ?? DEFAULT_POOL_RATE_PER_FRAME_PAISA),
+    framesPlayed: Math.max(1, Number(raw.framesPlayed || 1)),
+    menuItems,
+    menuSubtotalPaisa,
+    playFeePaisa:
+      raw.playFeePaisa !== null && raw.playFeePaisa !== undefined ? Number(raw.playFeePaisa) : null,
     startedAt,
     startedAtMs,
     endRequestedAt: raw.endRequestedAt ? String(raw.endRequestedAt) : null,
@@ -492,6 +527,7 @@ export const firestoreStore: DataStore = {
       clubNameLower: clubName.toLowerCase(),
       activeTableCount: tableCount,
       ratePerMinutePaisa: 500,
+      ratePerFramePaisa: DEFAULT_POOL_RATE_PER_FRAME_PAISA,
       esewaQrImage: null,
       khaltiQrImage: null,
       bankQrImage: null,
@@ -511,9 +547,11 @@ export const firestoreStore: DataStore = {
         tableNumber: i,
         tableCode,
         name: `Table ${i}`,
+        mode: "snooker",
         status: "available",
         isVisible: true,
         customRatePerMinutePaisa: null,
+        customRatePerFramePaisa: null,
         customQrImage: null,
         updatedAt: nowIso,
       };
@@ -522,6 +560,7 @@ export const firestoreStore: DataStore = {
           ...tbl,
           ratePerMin: null,
           ratePerHr: null,
+          ratePerFrame: null,
           endRequestedAt: null,
           activeSessionId: null,
         })
@@ -550,6 +589,7 @@ export const firestoreStore: DataStore = {
     }
     if (patch.activeTableCount !== undefined) updates.activeTableCount = patch.activeTableCount;
     if (patch.ratePerMinutePaisa !== undefined) updates.ratePerMinutePaisa = patch.ratePerMinutePaisa;
+    if (patch.ratePerFramePaisa !== undefined) updates.ratePerFramePaisa = patch.ratePerFramePaisa;
     if (patch.esewaQrImage !== undefined) updates.esewaQrImage = patch.esewaQrImage;
     if (patch.khaltiQrImage !== undefined) updates.khaltiQrImage = patch.khaltiQrImage;
     if (patch.bankQrImage !== undefined) updates.bankQrImage = patch.bankQrImage;
@@ -624,6 +664,7 @@ export const firestoreStore: DataStore = {
     }
     const updates: Record<string, unknown> = { updatedAt: new Date().toISOString() };
     if (patch.name !== undefined) updates.name = patch.name;
+    if (patch.mode !== undefined) updates.mode = patch.mode;
     if (patch.status !== undefined) updates.status = patch.status;
     if (patch.isVisible !== undefined) updates.isVisible = patch.isVisible;
     if (patch.customRatePerMinutePaisa !== undefined) {
@@ -635,6 +676,13 @@ export const firestoreStore: DataStore = {
       updates.ratePerHr =
         patch.customRatePerMinutePaisa !== null
           ? paisaToRupees(perMinuteToHourlyPaisa(patch.customRatePerMinutePaisa))
+          : null;
+    }
+    if (patch.customRatePerFramePaisa !== undefined) {
+      updates.customRatePerFramePaisa = patch.customRatePerFramePaisa;
+      updates.ratePerFrame =
+        patch.customRatePerFramePaisa !== null
+          ? paisaToRupees(patch.customRatePerFramePaisa)
           : null;
     }
     if (patch.customQrImage !== undefined) updates.customQrImage = patch.customQrImage;
@@ -668,6 +716,7 @@ export const firestoreStore: DataStore = {
 
       const updates: Record<string, unknown> = { updatedAt: nowIso };
       if (patch.name !== undefined) updates.name = patch.name;
+      if (patch.mode !== undefined) updates.mode = patch.mode;
       if (patch.status !== undefined) updates.status = patch.status;
       if (patch.isVisible !== undefined) updates.isVisible = patch.isVisible;
       if (patch.customRatePerMinutePaisa !== undefined) {
@@ -679,6 +728,13 @@ export const firestoreStore: DataStore = {
         updates.ratePerHr =
           patch.customRatePerMinutePaisa !== null
             ? paisaToRupees(perMinuteToHourlyPaisa(patch.customRatePerMinutePaisa))
+            : null;
+      }
+      if (patch.customRatePerFramePaisa !== undefined) {
+        updates.customRatePerFramePaisa = patch.customRatePerFramePaisa;
+        updates.ratePerFrame =
+          patch.customRatePerFramePaisa !== null
+            ? paisaToRupees(patch.customRatePerFramePaisa)
             : null;
       }
       if (patch.customQrImage !== undefined) updates.customQrImage = patch.customQrImage;
@@ -713,9 +769,11 @@ export const firestoreStore: DataStore = {
           tableNumber: i,
           tableCode,
           name: `Table ${i}`,
+          mode: "snooker",
           status: "available",
           isVisible: true,
           customRatePerMinutePaisa: null,
+          customRatePerFramePaisa: null,
           customQrImage: null,
           updatedAt: nowIso,
         };
@@ -723,6 +781,7 @@ export const firestoreStore: DataStore = {
           ...tbl,
           ratePerMin: null,
           ratePerHr: null,
+          ratePerFrame: null,
           endRequestedAt: null,
           activeSessionId: null,
         });
@@ -807,6 +866,10 @@ export const firestoreStore: DataStore = {
     const updates: Record<string, unknown> = { updatedAt: new Date().toISOString() };
     if (patch.status !== undefined) updates.status = patch.status;
     if (patch.playerCount !== undefined) updates.playerCount = patch.playerCount;
+    if (patch.framesPlayed !== undefined) updates.framesPlayed = patch.framesPlayed;
+    if (patch.menuItems !== undefined) updates.menuItems = patch.menuItems;
+    if (patch.menuSubtotalPaisa !== undefined) updates.menuSubtotalPaisa = patch.menuSubtotalPaisa;
+    if (patch.playFeePaisa !== undefined) updates.playFeePaisa = patch.playFeePaisa;
     if (patch.endRequestedAt !== undefined) updates.endRequestedAt = patch.endRequestedAt;
     if (patch.endedAt !== undefined) updates.endedAt = patch.endedAt;
     if (patch.durationSeconds !== undefined) updates.durationSeconds = patch.durationSeconds;

@@ -5,6 +5,11 @@ import { useRouter } from "next/navigation";
 import { AccountGate } from "@/components/manager/account-gate";
 import { ManagerBoard } from "@/components/manager/manager-board";
 import { isFirebaseConfigured, subscribeApprovedClub } from "@/lib/firebase";
+import {
+  clearVerifiedAccountCache,
+  loadVerifiedAccountCache,
+  saveVerifiedAccountCache,
+} from "@/lib/offline-store";
 import type { HouseAccount } from "@/lib/types";
 
 interface MeResponse {
@@ -38,14 +43,38 @@ export function ManagerApp() {
         return;
       }
       if (json.lockedOut) {
+        clearVerifiedAccountCache(json.account?.clubId);
         setForcedLockoutNotice({
           email: json.lockedAccountEmail || "",
           clubName: json.clubName || "CuePay",
         });
-      } else if (json.canAccessDashboard) {
+      } else if (json.canAccessDashboard && json.account) {
         setForcedLockoutNotice(null);
+        saveVerifiedAccountCache(json.account, json.clubName || json.account.clubName || "CuePay");
+      } else {
+        clearVerifiedAccountCache(json.account?.clubId);
       }
       setMe(json);
+    } catch {
+      // Offline fallback ONLY if user already passed one-time verification on this device
+      const cached = loadVerifiedAccountCache();
+      if (cached) {
+        setMe({
+          account: cached.account,
+          isOwner: false,
+          canAccessDashboard: true,
+          lockReason: null,
+          clubName: cached.clubName,
+        });
+      } else {
+        setMe({
+          account: null,
+          isOwner: false,
+          canAccessDashboard: false,
+          lockReason: "unauthenticated",
+          clubName: "CuePay",
+        });
+      }
     } finally {
       setChecking(false);
     }
@@ -54,6 +83,7 @@ export function ManagerApp() {
   const handleImmediateLockout = useCallback(
     async (email?: string | null, clubName?: string | null) => {
       const curr = meRef.current;
+      clearVerifiedAccountCache(curr?.account?.clubId);
       setForcedLockoutNotice({
         email: email || curr?.account?.email || "",
         clubName: clubName || curr?.clubName || "CuePay",

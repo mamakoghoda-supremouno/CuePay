@@ -15,6 +15,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { BrandLogo } from "@/components/brand-logo";
+import { InstallCuePayButton } from "@/components/pwa-provider";
 import { ThemeSwitcher } from "@/components/theme-provider";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -388,7 +389,8 @@ export function AccountGate({
   }
 
   const topRightControls = (
-    <div className="fixed top-4 right-4 z-40">
+    <div className="fixed top-4 right-4 z-40 flex items-center gap-2">
+      <InstallCuePayButton />
       <ThemeSwitcher compact />
     </div>
   );
@@ -401,7 +403,7 @@ export function AccountGate({
 
         <div className="w-full max-w-md space-y-6">
           <div className="flex flex-col items-center text-center">
-            <BrandLogo href="/" subtitle="Your Game. Your Time. Your Bill." />
+            <BrandLogo href="/" subtitle="All-purpose app for snooker and pool houses" />
           </div>
 
           <Card
@@ -531,7 +533,7 @@ export function AccountGate({
 
       <div className="w-full max-w-sm space-y-7">
         <div className="flex flex-col items-center text-center space-y-2">
-          <BrandLogo href="/" subtitle="Your Game. Your Time. Your Bill." />
+          <BrandLogo href="/" subtitle="All-purpose app for snooker and pool houses" />
         </div>
 
         <Card className="border-slate-800/80 shadow-md rounded-2xl overflow-hidden">

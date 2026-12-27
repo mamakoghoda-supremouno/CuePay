@@ -16,14 +16,22 @@ import {
   WifiOff,
 } from "lucide-react";
 import { BrandLogo } from "@/components/brand-logo";
+import { CheckoutReceipt } from "@/components/checkout-receipt";
 import { LiveSessionHero, LiveSessionSummaryRow } from "@/components/live-table-timer";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Modal } from "@/components/ui/modal";
 import { StatusBadge } from "@/components/ui/status-badge";
+import {
+  calculateMenuSubtotalPaisa,
+  calculatePoolFrameBill,
+  DEFAULT_POOL_RATE_PER_FRAME_PAISA,
+  normalizeMenuItems,
+} from "@/lib/billing";
 import { getSyncedNow, startClockSync } from "@/lib/clock-sync";
 import { isFirebaseConfigured, subscribeClubSession } from "@/lib/firebase";
 import { formatDurationReadable, formatNepalTime, formatNpr } from "@/lib/money";
+import type { MenuBillItem, TableMode } from "@/lib/types";
 
 interface PlayerSessionData {
   serverTime: string;
@@ -41,13 +49,21 @@ interface PlayerSessionData {
     tableCode: string;
     tableNumber: number;
     name: string;
+    mode?: TableMode;
     status: string;
   };
   session: {
     id: string;
     status: "active" | "awaiting_payment" | "paid";
+    mode?: TableMode;
+    sessionNumber?: number;
     playerCount: number;
     ratePerMinutePaisa: number;
+    ratePerFramePaisa?: number;
+    framesPlayed?: number;
+    menuItems?: MenuBillItem[];
+    menuSubtotalPaisa?: number;
+    playFeePaisa?: number | null;
     startedAt: string;
     startedAtMs: number;
     endRequestedAt: string | null;
@@ -61,6 +77,8 @@ interface PlayerSessionData {
   bill: {
     totalPaisa: number;
     rawChargePaisa: number;
+    playCostPaisa?: number;
+    menuSubtotalPaisa?: number;
     breakdownText: string;
   };
 }
@@ -178,12 +196,27 @@ export default function PlayerLiveSessionPage() {
           typeof doc.startedAtMs === "number" && Number.isFinite(doc.startedAtMs)
             ? doc.startedAtMs
             : new Date(nextStartedAt).getTime();
+        const nextFrames =
+          typeof doc.framesPlayed === "number" ? Math.max(1, doc.framesPlayed) : prev.session.framesPlayed ?? 1;
+        const nextMenuItems = Array.isArray(doc.menuItems)
+          ? normalizeMenuItems(doc.menuItems as Array<{ id?: string; name: string; qty: number; ratePaisa: number }>)
+          : prev.session.menuItems ?? [];
+        const nextMenuSub =
+          typeof doc.menuSubtotalPaisa === "number"
+            ? doc.menuSubtotalPaisa
+            : calculateMenuSubtotalPaisa(nextMenuItems);
+        const nextPlayFee =
+          typeof doc.playFeePaisa === "number" ? doc.playFeePaisa : prev.session.playFeePaisa ?? null;
 
         return {
           ...prev,
           session: {
             ...prev.session,
             status: nextStatus,
+            framesPlayed: nextFrames,
+            menuItems: nextMenuItems,
+            menuSubtotalPaisa: nextMenuSub,
+            playFeePaisa: nextPlayFee,
             playerCount: typeof doc.playerCount === "number" ? doc.playerCount : prev.session.playerCount,
             startedAt: nextStartedAt,
             startedAtMs: nextStartedAtMs,
@@ -200,10 +233,12 @@ export default function PlayerLiveSessionPage() {
               (doc.paymentMethod as PlayerSessionData["session"]["paymentMethod"]) ?? prev.session.paymentMethod,
             paidAt: doc.paidAt ? String(doc.paidAt) : prev.session.paidAt,
           },
-          bill:
-            nextFinal !== null
-              ? { ...prev.bill, totalPaisa: nextFinal }
-              : prev.bill,
+          bill: {
+            ...prev.bill,
+            menuSubtotalPaisa: nextMenuSub,
+            playCostPaisa: nextPlayFee ?? prev.bill.playCostPaisa,
+            totalPaisa: nextFinal !== null ? nextFinal : prev.bill.totalPaisa,
+          },
         };
       });
     });
@@ -319,7 +354,18 @@ export default function PlayerLiveSessionPage() {
       : new Date(data.session.startedAt).getTime();
 
   const finalSeconds = data.session.durationSeconds ?? data.elapsedSeconds;
-  const finalTotalPaisa = data.session.finalAmountPaisa ?? data.bill.totalPaisa;
+  const sessionMode: TableMode =
+    data.session.mode === "pool" || data.table.mode === "pool" ? "pool" : "snooker";
+  const framesPlayed = Math.max(1, data.session.framesPlayed ?? 1);
+  const ratePerFramePaisa = data.session.ratePerFramePaisa ?? DEFAULT_POOL_RATE_PER_FRAME_PAISA;
+  const menuItems = data.session.menuItems ?? [];
+  const menuSubtotalPaisa = data.session.menuSubtotalPaisa ?? calculateMenuSubtotalPaisa(menuItems);
+  const playCostPaisa =
+    data.session.playFeePaisa ??
+    (sessionMode === "pool"
+      ? calculatePoolFrameBill(ratePerFramePaisa, framesPlayed).totalPaisa
+      : data.bill.playCostPaisa ?? data.bill.rawChargePaisa);
+  const finalTotalPaisa = data.session.finalAmountPaisa ?? playCostPaisa + menuSubtotalPaisa;
 
   const endRequested = Boolean(data.session.status === "active" && data.session.endRequestedAt);
   const activeQr = uploadedQrs.find((q) => q.key === selectedQrKey) || uploadedQrs[0] || null;
@@ -361,10 +407,32 @@ export default function PlayerLiveSessionPage() {
                 <h1 className="text-2xl font-bold text-white mt-0.5">{data.table.name}</h1>
               </div>
 
-              <LiveSessionHero
-                startedAtMs={startMs}
-                ratePerMinutePaisa={data.session.ratePerMinutePaisa}
-              />
+              {sessionMode === "pool" ? (
+                <>
+                  <div>
+                    <div className="text-xs uppercase tracking-widest text-slate-400">Frames Played</div>
+                    <div className="mt-1 font-mono text-5xl sm:text-6xl font-bold tracking-tight text-white tabular-nums">
+                      {framesPlayed}
+                    </div>
+                  </div>
+                  <div className="inline-flex flex-col items-center rounded-2xl border border-sky-500/35 bg-slate-950/85 px-7 py-3.5">
+                    <span className="text-[11px] uppercase tracking-wider text-slate-400">Live Bill</span>
+                    <span className="text-4xl font-bold text-sky-300 tabular-nums mt-0.5">
+                      {formatNpr(playCostPaisa + menuSubtotalPaisa)}
+                    </span>
+                    <span className="text-[11px] text-slate-400 mt-0.5">
+                      {framesPlayed} {framesPlayed === 1 ? "frame" : "frames"} × {formatNpr(ratePerFramePaisa)}/frame
+                      {menuSubtotalPaisa > 0 ? ` • Menu ${formatNpr(menuSubtotalPaisa)}` : ""}
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <LiveSessionHero
+                  startedAtMs={startMs}
+                  ratePerMinutePaisa={data.session.ratePerMinutePaisa}
+                  menuSubtotalPaisa={menuSubtotalPaisa}
+                />
+              )}
             </div>
 
             <CardContent className="p-6 space-y-4">
@@ -435,7 +503,23 @@ export default function PlayerLiveSessionPage() {
               </div>
             </div>
 
-            <CardContent className="p-6 space-y-5">
+            <CardContent className="p-5 sm:p-6 space-y-5">
+              <CheckoutReceipt
+                clubName={data.clubName}
+                tableName={data.table.name}
+                mode={sessionMode}
+                sessionNumber={data.session.sessionNumber ?? 1}
+                dateTimeIso={data.session.endedAt || data.session.startedAt}
+                durationSeconds={finalSeconds}
+                ratePerMinutePaisa={data.session.ratePerMinutePaisa}
+                framesPlayed={framesPlayed}
+                ratePerFramePaisa={ratePerFramePaisa}
+                menuItems={menuItems}
+                menuSubtotalPaisa={menuSubtotalPaisa}
+                playCostPaisa={playCostPaisa}
+                grandTotalPaisa={finalTotalPaisa}
+              />
+
               {/* Show ONLY payment QR(s) actually uploaded by the manager (ZERO defaults/placeholders) */}
               {uploadedQrs.length > 0 && activeQr ? (
                 <div className="space-y-3">
@@ -567,7 +651,7 @@ export default function PlayerLiveSessionPage() {
       </div>
 
       <footer className="mt-6 text-center text-xs text-slate-500">
-        CuePay • Your Game. Your Time. Your Bill.
+        CuePay • All-purpose app for snooker and pool houses
       </footer>
 
       {/* Anti-Fraud End Game Request Confirmation Modal */}
@@ -575,7 +659,7 @@ export default function PlayerLiveSessionPage() {
         open={confirmEndOpen}
         onClose={() => setConfirmEndOpen(false)}
         title="Request End Game?"
-        description="Sends a live confirmation alert to the Manager / Waiter. Your timer continues running until staff approves."
+        description="Sends a live confirmation alert to the Manager / Waiter. Your session stays active until staff approves."
       >
         <div className="space-y-4">
           {endError && (
@@ -583,10 +667,28 @@ export default function PlayerLiveSessionPage() {
               {endError}
             </div>
           )}
-          <LiveSessionSummaryRow
-            startedAtMs={startMs}
-            ratePerMinutePaisa={data.session.ratePerMinutePaisa}
-          />
+          {sessionMode === "pool" ? (
+            <div className="rounded-xl border border-slate-800 bg-slate-950 p-4 flex items-center justify-between">
+              <div>
+                <div className="text-xs text-slate-400">Frames Played</div>
+                <div className="font-mono text-lg font-bold text-white tabular-nums">
+                  {framesPlayed} {framesPlayed === 1 ? "frame" : "frames"}
+                </div>
+              </div>
+              <div className="text-right">
+                <div className="text-xs text-slate-400">Current Total</div>
+                <div className="text-xl font-bold text-sky-300 tabular-nums">
+                  {formatNpr(playCostPaisa + menuSubtotalPaisa)}
+                </div>
+              </div>
+            </div>
+          ) : (
+            <LiveSessionSummaryRow
+              startedAtMs={startMs}
+              ratePerMinutePaisa={data.session.ratePerMinutePaisa}
+              menuSubtotalPaisa={menuSubtotalPaisa}
+            />
+          )}
           <div className="flex gap-2.5">
             <Button
               variant="secondary"

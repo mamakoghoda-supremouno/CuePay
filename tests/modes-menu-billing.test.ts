@@ -1,0 +1,229 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { resetDbForTests } from "@/lib/db";
+import { registerClubByEmail } from "@/lib/auth";
+import {
+  endTableSession,
+  getDashboardSnapshot,
+  getLivePlayerSession,
+  manageAccountSubscription,
+  settleTablePayment,
+  startTableSession,
+  updateSessionFrames,
+  updateSessionMenuItems,
+  updateTableConfig,
+  updateVaultSettings,
+} from "@/lib/house-engine";
+import { rupeesToPaisa } from "@/lib/money";
+
+describe("CuePay Snooker/Pool Modes, Frame Billing & Menu Billing", () => {
+  beforeEach(() => {
+    resetDbForTests(":memory:");
+  });
+
+  async function createApprovedClub() {
+    const t0 = new Date("2026-12-27T10:00:00.000Z");
+    const acc = await registerClubByEmail({
+      email: "snooker.pool.club@gmail.com",
+      password: "CuePayTestPassword1!",
+    });
+    await manageAccountSubscription({
+      accountId: acc.id,
+      action: "approve",
+      ownerEmail: "hridayaadhikari700@gmail.com",
+      serverNow: t0,
+    });
+    return { clubId: acc.clubId!, t0 };
+  }
+
+  it("configures Snooker (rate/min) and Pool (rate/frame) tables, preserves custom rates on mode switch, and persists them", async () => {
+    const { clubId } = await createApprovedClub();
+
+    await updateVaultSettings(clubId, {
+      clubName: "Kathmandu Cue House",
+      activeTableCount: 3,
+      ratePerMinutePaisa: rupeesToPaisa(5),
+      ratePerFramePaisa: rupeesToPaisa(60),
+    });
+
+    await updateTableConfig(clubId, {
+      tableId: "table-1",
+      name: "Snooker Table 1",
+      mode: "snooker",
+      ratePerMin: 6,
+    });
+
+    await updateTableConfig(clubId, {
+      tableId: "table-2",
+      name: "Pool Table 1",
+      mode: "pool",
+      ratePerFrame: 80,
+    });
+
+    const snap = await getDashboardSnapshot(clubId);
+    expect(snap.config.clubName).toBe("Kathmandu Cue House");
+    expect(snap.config.ratePerFramePaisa).toBe(6000);
+
+    const t1 = snap.tables.find((t) => t.tableCode === "table-1")!;
+    const t2 = snap.tables.find((t) => t.tableCode === "table-2")!;
+    const t3 = snap.tables.find((t) => t.tableCode === "table-3")!;
+
+    expect(t1.name).toBe("Snooker Table 1");
+    expect(t1.mode).toBe("snooker");
+    expect(t1.effectiveRatePerMinutePaisa).toBe(600);
+
+    expect(t2.name).toBe("Pool Table 1");
+    expect(t2.mode).toBe("pool");
+    expect(t2.customRatePerFramePaisa).toBe(8000);
+    expect(t2.effectiveRatePerFramePaisa).toBe(8000);
+
+    expect(t3.mode).toBe("snooker");
+    expect(t3.effectiveRatePerFramePaisa).toBe(6000);
+
+    // Switching Pool Table 1 -> Snooker -> Pool preserves its name and custom Pool rate cleanly
+    await updateTableConfig(clubId, { tableId: t2.id, mode: "snooker" });
+    const switchedToSnooker = (await getDashboardSnapshot(clubId)).tables.find(
+      (t) => t.id === t2.id
+    )!;
+    expect(switchedToSnooker.mode).toBe("snooker");
+    expect(switchedToSnooker.name).toBe("Pool Table 1");
+    expect(switchedToSnooker.customRatePerFramePaisa).toBe(8000);
+
+    await updateTableConfig(clubId, { tableId: t2.id, mode: "pool" });
+    const switchedBackToPool = (await getDashboardSnapshot(clubId)).tables.find(
+      (t) => t.id === t2.id
+    )!;
+    expect(switchedBackToPool.mode).toBe("pool");
+    expect(switchedBackToPool.name).toBe("Pool Table 1");
+    expect(switchedBackToPool.effectiveRatePerFramePaisa).toBe(8000);
+  });
+
+  it("bills Pool tables by framesPlayed × ratePerFrame and allows adjusting frames before and during checkout", async () => {
+    const { clubId, t0 } = await createApprovedClub();
+
+    await updateVaultSettings(clubId, {
+      clubName: "Everest Pool & Snooker",
+      activeTableCount: 2,
+      ratePerMinutePaisa: rupeesToPaisa(5),
+      ratePerFramePaisa: rupeesToPaisa(50),
+    });
+
+    await updateTableConfig(clubId, {
+      tableId: "table-2",
+      name: "Pool Table 1",
+      mode: "pool",
+      ratePerFrame: 75,
+    });
+
+    // Starts at 1 frame = Rs. 75 (7500 paisa)
+    const started = await startTableSession({
+      clubId,
+      tableId: "table-2",
+      playerCount: 2,
+      serverNow: t0,
+    });
+    expect(started.session.mode).toBe("pool");
+    expect(started.session.framesPlayed).toBe(1);
+    expect(started.session.ratePerFramePaisa).toBe(7500);
+    expect(started.session.sessionNumber).toBe(1);
+
+    // Tap +1 Frame twice -> 3 frames = Rs. 225 (22500 paisa)
+    await updateSessionFrames(clubId, started.session.id, 3);
+    const midSnap = await getDashboardSnapshot(clubId, new Date(t0.getTime() + 12 * 60_000));
+    const poolCard = midSnap.tables.find((t) => t.tableCode === "table-2")!;
+    expect(poolCard.activeSession?.framesPlayed).toBe(3);
+    expect(poolCard.activeSession?.playCostPaisa).toBe(22500);
+    expect(poolCard.activeSession?.currentAmountPaisa).toBe(22500);
+
+    // End session freezes play fee at 3 frames = 22500
+    const ended = await endTableSession({
+      sessionId: started.session.id,
+      staffClubId: clubId,
+      serverNow: new Date(t0.getTime() + 15 * 60_000),
+    });
+    expect(ended.session.playFeePaisa).toBe(22500);
+    expect(ended.session.finalAmountPaisa).toBe(22500);
+
+    // Adjust frames right on checkout (+1 Frame -> 4 frames = Rs. 300)
+    const adjusted = await updateSessionFrames(clubId, started.session.id, 4);
+    expect(adjusted.framesPlayed).toBe(4);
+    expect(adjusted.playFeePaisa).toBe(30000);
+    expect(adjusted.finalAmountPaisa).toBe(30000);
+  });
+
+  it("adds Menu Billing items (Momo Chicken × 2 @ 150 = 300) and computes combined checkout grand total", async () => {
+    const { clubId, t0 } = await createApprovedClub();
+
+    await updateVaultSettings(clubId, {
+      clubName: "Royal Snooker & Pool",
+      activeTableCount: 2,
+      ratePerMinutePaisa: rupeesToPaisa(5),
+      ratePerFramePaisa: rupeesToPaisa(50),
+    });
+
+    await updateTableConfig(clubId, {
+      tableId: "table-1",
+      name: "Snooker Table 1",
+      mode: "snooker",
+      ratePerMin: 5,
+    });
+
+    const started = await startTableSession({
+      clubId,
+      tableId: "table-1",
+      playerCount: 2,
+      serverNow: t0,
+    });
+
+    // Add Momo (Chicken) × 2 @ NPR 150 = NPR 300, plus Tea (Milk) × 2 @ NPR 40 = NPR 80 -> Menu subtotal NPR 380
+    const withMenu = await updateSessionMenuItems(clubId, started.session.id, [
+      { id: "m1", name: "Momo (Chicken)", qty: 2, ratePaisa: rupeesToPaisa(150) },
+      { id: "m2", name: "Tea (Milk)", qty: 2, ratePaisa: rupeesToPaisa(40) },
+    ]);
+    expect(withMenu.menuItems).toHaveLength(2);
+    expect(withMenu.menuItems[0].amountPaisa).toBe(30000);
+    expect(withMenu.menuItems[1].amountPaisa).toBe(8000);
+    expect(withMenu.menuSubtotalPaisa).toBe(38000);
+
+    // After 10 minutes @ NPR 5/min -> Play Fee = NPR 50 (5000 paisa) + Menu = NPR 380 (38000 paisa) => Grand Total NPR 430 (43000 paisa)
+    const t10 = new Date(t0.getTime() + 10 * 60_000);
+    const livePlayer = (await getLivePlayerSession(started.session.id, t10))!;
+    expect(livePlayer.clubName).toBe("Royal Snooker & Pool");
+    expect(livePlayer.bill.playCostPaisa).toBe(5000);
+    expect(livePlayer.bill.menuSubtotalPaisa).toBe(38000);
+    expect(livePlayer.bill.totalPaisa).toBe(43000);
+
+    const ended = await endTableSession({
+      sessionId: started.session.id,
+      staffClubId: clubId,
+      serverNow: t10,
+    });
+    expect(ended.session.playFeePaisa).toBe(5000);
+    expect(ended.session.menuSubtotalPaisa).toBe(38000);
+    expect(ended.session.finalAmountPaisa).toBe(43000);
+
+    // Edit menu before settlement: remove Tea, keep Momo (Chicken) × 2 @ 150 = 300 -> Grand Total NPR 350
+    const edited = await updateSessionMenuItems(clubId, started.session.id, [
+      { id: "m1", name: "Momo (Chicken)", qty: 2, ratePaisa: rupeesToPaisa(150) },
+    ]);
+    expect(edited.menuSubtotalPaisa).toBe(30000);
+    expect(edited.finalAmountPaisa).toBe(35000);
+
+    // Settle via Cash -> records combined total and increments session number on next game
+    const settled = await settleTablePayment({
+      sessionId: started.session.id,
+      clubId,
+      method: "cash",
+      serverNow: new Date(t10.getTime() + 60_000),
+    });
+    expect(settled.session.status).toBe("paid");
+    expect(settled.session.finalAmountPaisa).toBe(35000);
+
+    const nextStarted = await startTableSession({
+      clubId,
+      tableId: "table-1",
+      playerCount: 2,
+      serverNow: new Date(t10.getTime() + 120_000),
+    });
+    expect(nextStarted.session.sessionNumber).toBe(2);
+  });
+});

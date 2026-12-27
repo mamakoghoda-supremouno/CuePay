@@ -23,25 +23,45 @@ import {
   Volume2,
   VolumeX,
   Wallet,
+  WifiOff,
 } from "lucide-react";
 import { BrandLogo } from "@/components/brand-logo";
+import { CheckoutReceipt } from "@/components/checkout-receipt";
+import { InstallCuePayButton } from "@/components/pwa-provider";
 import { ThemeSwitcher } from "@/components/theme-provider";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Modal } from "@/components/ui/modal";
 import { ChangePasswordForm } from "@/components/manager/change-password-form";
+import { MenuBillingModal } from "@/components/manager/menu-billing-modal";
 import { EndGameRequestRow, PaymentQueueRow, TableCard } from "@/components/manager/table-card";
 import { VaultDrawer, type VaultTab } from "@/components/manager/vault-drawer";
-import { calculatePayAsYouGoBill } from "@/lib/billing";
+import {
+  calculateMenuSubtotalPaisa,
+  calculatePayAsYouGoBill,
+  calculatePoolFrameBill,
+  DEFAULT_POOL_RATE_PER_FRAME_PAISA,
+  normalizeMenuItems,
+} from "@/lib/billing";
 import { getSyncedNow, startClockSync } from "@/lib/clock-sync";
 import { isFirebaseConfigured, subscribeClubSessions, subscribeClubTables } from "@/lib/firebase";
 import { formatDurationReadable, formatNepalTime, formatNpr } from "@/lib/money";
+import {
+  clearVerifiedAccountCache,
+  enqueueOfflineMutation,
+  flushOfflineQueue,
+  loadDashboardCache,
+  loadOfflineQueue,
+  saveDashboardCache,
+} from "@/lib/offline-store";
 import type {
   HouseAccount,
   HouseConfig,
   LiveTableCardData,
+  MenuBillItem,
   SettledBillRecord,
   SettlementMethod,
+  TableMode,
 } from "@/lib/types";
 
 type PaymentQrMethod = "esewa" | "khalti" | "bank_qr";
@@ -261,6 +281,13 @@ export function ManagerBoard({
 
   const [loading, setLoading] = useState(true);
   const [realtimeLive, setRealtimeLive] = useState(false);
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator === "undefined" ? true : navigator.onLine
+  );
+  const [offlineQueueCount, setOfflineQueueCount] = useState(() =>
+    account.clubId ? loadOfflineQueue(account.clubId).length : 0
+  );
+  const [modeFilter, setModeFilter] = useState<"all" | TableMode>("all");
   const [soundOn, setSoundOn] = useState(true);
   const [tvMode, setTvMode] = useState(false);
   const soundOnRef = useRef(true);
@@ -275,6 +302,9 @@ export function ManagerBoard({
 
   // Standalone Quick Payment QR Modal (eSewa QR / Khalti QR / Bank QR — manual close via × only)
   const [quickQrMethod, setQuickQrMethod] = useState<PaymentQrMethod | null>(null);
+
+  // Menu Billing Modal (manual close via × or Done only)
+  const [menuModalTableId, setMenuModalTableId] = useState<string | null>(null);
 
   // Shared Manager & Waiter Payment Settlement Modal (manual close via × only)
   const [settleModal, setSettleModal] = useState<{
@@ -319,11 +349,23 @@ export function ManagerBoard({
     setVaultOpen(false);
     setChangePwOpen(false);
     setQuickQrMethod(null);
+    setMenuModalTableId(null);
     setSettleModal(null);
     setEndTarget(null);
     setQrModalTable(null);
     setHistoryOpen(false);
   }, []);
+
+  // Persist latest snapshot locally for instant offline resilience after one-time verification
+  const commitDashboardSnapshot = useCallback(
+    (next: DashboardSnapshot) => {
+      setData(next);
+      if (account.clubId) {
+        saveDashboardCache(account.clubId, next);
+      }
+    },
+    [account.clubId]
+  );
 
   const pickDefaultQrMethod = useCallback((cfg?: HouseConfig | null): PaymentQrMethod => {
     if (cfg?.esewaQrImage) return "esewa";
@@ -346,6 +388,7 @@ export function ManagerBoard({
         const res = await fetch("/api/dashboard/overview", { cache: "no-store" });
         if (res.status === 401 || res.status === 402 || res.status === 403) {
           const errJson = await res.json().catch(() => ({}));
+          clearVerifiedAccountCache(account.clubId);
           closeAllOverlays();
           if (errJson?.code === "ACCOUNT_SUSPENDED") {
             onForceLockoutRef.current();
@@ -356,7 +399,8 @@ export function ManagerBoard({
         }
         if (!res.ok) return;
         const json = (await res.json()) as DashboardSnapshot;
-        setData(json);
+        setIsOnline(true);
+        commitDashboardSnapshot(json);
 
         // Chime + toast if a new player End Game request just arrived
         const nextReqIds = new Set(json.endGameRequests.map((t) => t.id));
@@ -378,12 +422,69 @@ export function ManagerBoard({
             setSettleModal({ table: endedTbl, settledMethod: null });
           }
         }
+      } catch {
+        setIsOnline(false);
+        if (!dataRef.current && account.clubId) {
+          const cached = loadDashboardCache<DashboardSnapshot>(account.clubId);
+          if (cached) {
+            setData(cached);
+          }
+        }
       } finally {
         setLoading(false);
       }
     },
-    [closeAllOverlays, pickDefaultQrMethod, pushToast]
+    [account.clubId, closeAllOverlays, commitDashboardSnapshot, pickDefaultQrMethod, pushToast]
   );
+
+  // Online / Offline detection + automatic pending-change sync to Cloud Firestore when connection returns
+  useEffect(() => {
+    const clubId = account.clubId;
+    if (!clubId) return;
+
+    const syncPending = async () => {
+      if (typeof navigator !== "undefined" && !navigator.onLine) return;
+      const queued = loadOfflineQueue(clubId);
+      if (queued.length === 0) {
+        setOfflineQueueCount(0);
+        return;
+      }
+      setPendingSyncCount((c) => c + 1);
+      try {
+        const res = await flushOfflineQueue(clubId);
+        setOfflineQueueCount(res.remainingCount);
+        if (res.syncedCount > 0) {
+          pushToast(
+            `Back online — synced ${res.syncedCount} offline ${res.syncedCount === 1 ? "change" : "changes"} to Cloud Firestore.`,
+            "emerald"
+          );
+          await loadOverview();
+        }
+      } finally {
+        setPendingSyncCount((c) => Math.max(0, c - 1));
+      }
+    };
+
+    const handleOnline = () => {
+      setIsOnline(true);
+      void syncPending();
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+      setRealtimeLive(false);
+    };
+
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    if (typeof navigator === "undefined" || navigator.onLine) {
+      void syncPending();
+    }
+
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+    };
+  }, [account.clubId, loadOverview, pushToast]);
 
   // Authoritative RTT-compensated server clock sync (on load + every 60s).
   useEffect(() => {
@@ -434,6 +535,8 @@ export function ManagerBoard({
         }
 
         const nextStatus = doc.status === "awaiting_payment" ? ("awaiting_payment" as const) : ("active" as const);
+        const mode: TableMode = doc.mode === "pool" ? "pool" : t.mode === "pool" ? "pool" : "snooker";
+        const sessionNumber = typeof doc.sessionNumber === "number" ? Math.max(1, doc.sessionNumber) : 1;
         const startedAt = String(doc.startedAt || new Date().toISOString());
         const startedAtMs =
           typeof doc.startedAtMs === "number" && Number.isFinite(doc.startedAtMs)
@@ -441,31 +544,64 @@ export function ManagerBoard({
             : new Date(startedAt).getTime();
         const ratePerMinutePaisa =
           typeof doc.ratePerMinutePaisa === "number" ? doc.ratePerMinutePaisa : t.effectiveRatePerMinutePaisa;
+        const ratePerFramePaisa =
+          typeof doc.ratePerFramePaisa === "number"
+            ? doc.ratePerFramePaisa
+            : t.effectiveRatePerFramePaisa ?? DEFAULT_POOL_RATE_PER_FRAME_PAISA;
+        const framesPlayed = typeof doc.framesPlayed === "number" ? Math.max(1, doc.framesPlayed) : 1;
+        const menuItems = Array.isArray(doc.menuItems)
+          ? normalizeMenuItems(doc.menuItems as Array<{ id?: string; name: string; qty: number; ratePaisa: number }>)
+          : [];
+        const menuSubtotalPaisa =
+          typeof doc.menuSubtotalPaisa === "number"
+            ? doc.menuSubtotalPaisa
+            : calculateMenuSubtotalPaisa(menuItems);
         const durationSeconds =
           typeof doc.durationSeconds === "number"
             ? doc.durationSeconds
             : Math.max(0, Math.floor((getSyncedNow() - startedAtMs) / 1000));
+        const computedPlayCostPaisa =
+          mode === "pool"
+            ? calculatePoolFrameBill(ratePerFramePaisa, framesPlayed).totalPaisa
+            : calculatePayAsYouGoBill({ ratePerMinutePaisa }, durationSeconds).totalPaisa;
+        const playCostPaisa =
+          typeof doc.playFeePaisa === "number" ? doc.playFeePaisa : computedPlayCostPaisa;
         const finalAmountPaisa =
           typeof doc.finalAmountPaisa === "number"
             ? doc.finalAmountPaisa
-            : calculatePayAsYouGoBill({ ratePerMinutePaisa }, durationSeconds).totalPaisa;
+            : playCostPaisa + menuSubtotalPaisa;
         const endRequestedAt =
           doc.endRequestedAt === null || doc.endRequestedAt === undefined ? null : String(doc.endRequestedAt);
         const endedAt = doc.endedAt ? String(doc.endedAt) : null;
         const playerCount = typeof doc.playerCount === "number" ? doc.playerCount : 2;
         const id = String(doc.id || "");
 
+        const sameMenu =
+          t.activeSession &&
+          t.activeSession.menuSubtotalPaisa === menuSubtotalPaisa &&
+          t.activeSession.menuItems.length === menuItems.length &&
+          t.activeSession.menuItems.every(
+            (m, i) =>
+              m.id === menuItems[i]?.id &&
+              m.name === menuItems[i]?.name &&
+              m.qty === menuItems[i]?.qty &&
+              m.ratePaisa === menuItems[i]?.ratePaisa
+          );
+
         if (
           t.status === nextStatus &&
           t.activeSession &&
           t.activeSession.id === id &&
           t.activeSession.status === nextStatus &&
+          t.activeSession.mode === mode &&
+          t.activeSession.framesPlayed === framesPlayed &&
           t.activeSession.playerCount === playerCount &&
           t.activeSession.startedAtMs === startedAtMs &&
           t.activeSession.endRequestedAt === endRequestedAt &&
           t.activeSession.endedAt === endedAt &&
           t.activeSession.durationSeconds === durationSeconds &&
-          t.activeSession.currentAmountPaisa === finalAmountPaisa
+          t.activeSession.currentAmountPaisa === finalAmountPaisa &&
+          sameMenu
         ) {
           return t;
         }
@@ -476,16 +612,22 @@ export function ManagerBoard({
           activeSession: {
             id,
             status: nextStatus,
+            mode,
+            sessionNumber,
             playerCount,
             ratePerMinutePaisa,
+            ratePerFramePaisa,
+            framesPlayed,
+            menuItems,
+            menuSubtotalPaisa,
+            playCostPaisa,
             startedAt,
             startedAtMs,
             endRequestedAt,
             endedAt,
             durationSeconds,
             currentAmountPaisa: finalAmountPaisa,
-            rawAmountPaisa:
-              typeof doc.rawAmountPaisa === "number" ? doc.rawAmountPaisa : finalAmountPaisa,
+            rawAmountPaisa: playCostPaisa,
           },
         };
 
@@ -516,12 +658,27 @@ export function ManagerBoard({
         }
         const tableId = String(d.tableId || "");
         const matchedTable = tableById.get(tableId);
+        const settledMenuItems = Array.isArray(d.menuItems)
+          ? normalizeMenuItems(d.menuItems as Array<{ id?: string; name: string; qty: number; ratePaisa: number }>)
+          : [];
+        const settledMenuSub =
+          typeof d.menuSubtotalPaisa === "number"
+            ? d.menuSubtotalPaisa
+            : calculateMenuSubtotalPaisa(settledMenuItems);
+        const settledPlayFee =
+          typeof d.playFeePaisa === "number" ? d.playFeePaisa : Math.max(0, amt - settledMenuSub);
         return {
           id: String(d.id || ""),
           tableId,
           tableName: matchedTable?.name || "Table",
           tableNumber: matchedTable?.tableNumber ?? 0,
+          mode: d.mode === "pool" ? "pool" : "snooker",
+          sessionNumber: typeof d.sessionNumber === "number" ? Math.max(1, d.sessionNumber) : 1,
           playerCount: typeof d.playerCount === "number" ? d.playerCount : 2,
+          framesPlayed: typeof d.framesPlayed === "number" ? Math.max(1, d.framesPlayed) : 1,
+          menuItems: settledMenuItems,
+          menuSubtotalPaisa: settledMenuSub,
+          playFeePaisa: settledPlayFee,
           startedAt: String(d.startedAt || ""),
           endedAt: String(d.endedAt || d.paidAt || ""),
           durationSeconds: typeof d.durationSeconds === "number" ? d.durationSeconds : 0,
@@ -559,7 +716,19 @@ export function ManagerBoard({
       }
       prevEndReqIdsRef.current = nextReqIds;
 
-      setData(nextSnap);
+      commitDashboardSnapshot(nextSnap);
+
+      // Keep open checkout modal synced in-place if menu or frames changed externally
+      if (settleModalRef.current && !settleModalRef.current.settledMethod) {
+        const refreshedModalTable = nextTables.find((t) => t.id === settleModalRef.current?.table.id);
+        if (refreshedModalTable?.activeSession) {
+          setSettleModal((curr) =>
+            curr && curr.table.id === refreshedModalTable.id && !curr.settledMethod
+              ? { ...curr, table: refreshedModalTable }
+              : curr
+          );
+        }
+      }
 
       // NOTE: Never close an open modal here! Only open checkout if no modal is currently open.
       if (newlyEndedTables.length > 0 && !tvModeRef.current && !settleModalRef.current) {
@@ -567,7 +736,7 @@ export function ManagerBoard({
         setSettleModal({ table: newlyEndedTables[0], settledMethod: null });
       }
     },
-    [pickDefaultQrMethod, pushToast]
+    [commitDashboardSnapshot, pickDefaultQrMethod, pushToast]
   );
 
   // Refs for stable single-subscription effect
@@ -609,10 +778,15 @@ export function ManagerBoard({
             const existing = curr.tables.find((t) => t.id === String(d.id || ""));
             const docCustomRate =
               typeof d.customRatePerMinutePaisa === "number" ? d.customRatePerMinutePaisa : null;
+            const docCustomFrameRate =
+              typeof d.customRatePerFramePaisa === "number" ? d.customRatePerFramePaisa : null;
+            const docMode: TableMode = d.mode === "pool" ? "pool" : "snooker";
             return (
               !existing ||
               (typeof d.name === "string" && d.name !== existing.name) ||
-              docCustomRate !== existing.customRatePerMinutePaisa
+              docMode !== existing.mode ||
+              docCustomRate !== existing.customRatePerMinutePaisa ||
+              docCustomFrameRate !== existing.customRatePerFramePaisa
             );
           });
         if (structureChanged) {
@@ -691,7 +865,7 @@ export function ManagerBoard({
   }, [account.clubId]);
 
   /**
-   * OPTIMISTIC START TABLE (~16ms instant visual response; rolls back only on server error)
+   * OPTIMISTIC START TABLE (~16ms instant visual response; queues locally if offline)
    */
   const handleStartFromManager = useCallback(
     async (table: LiveTableCardData) => {
@@ -701,6 +875,10 @@ export function ManagerBoard({
       const optimisticStartedAtMs = Math.round(getSyncedNow());
       const optimisticIso = new Date(optimisticStartedAtMs).toISOString();
       const tempSessionId = `opt_${table.id}_${optimisticStartedAtMs}`;
+      const isPool = table.mode === "pool";
+      const initialPlayCost = isPool
+        ? table.effectiveRatePerFramePaisa ?? DEFAULT_POOL_RATE_PER_FRAME_PAISA
+        : table.effectiveRatePerMinutePaisa;
 
       const nextTables = prev.tables.map((t) =>
         t.id === table.id
@@ -710,22 +888,44 @@ export function ManagerBoard({
               activeSession: {
                 id: tempSessionId,
                 status: "active" as const,
+                mode: t.mode,
+                sessionNumber: 1,
                 playerCount: 2,
                 ratePerMinutePaisa: t.effectiveRatePerMinutePaisa,
+                ratePerFramePaisa: t.effectiveRatePerFramePaisa ?? DEFAULT_POOL_RATE_PER_FRAME_PAISA,
+                framesPlayed: 1,
+                menuItems: [],
+                menuSubtotalPaisa: 0,
+                playCostPaisa: initialPlayCost,
                 startedAt: optimisticIso,
                 startedAtMs: optimisticStartedAtMs,
                 endRequestedAt: null,
                 endedAt: null,
                 durationSeconds: 0,
-                currentAmountPaisa: t.effectiveRatePerMinutePaisa,
-                rawAmountPaisa: t.effectiveRatePerMinutePaisa,
+                currentAmountPaisa: initialPlayCost,
+                rawAmountPaisa: initialPlayCost,
               },
             }
           : t
       );
 
+      const optimisticSnap = recomputeSnapshotDerived(prev, nextTables);
       inFlightTableIdsRef.current.add(table.id);
-      setData(recomputeSnapshotDerived(prev, nextTables));
+      commitDashboardSnapshot(optimisticSnap);
+
+      if (typeof navigator !== "undefined" && !navigator.onLine && account.clubId) {
+        const q = enqueueOfflineMutation(account.clubId, {
+          type: "start_session",
+          tableId: table.id,
+          tempSessionId,
+          playerCount: 2,
+        });
+        setOfflineQueueCount(q.length);
+        setIsOnline(false);
+        inFlightTableIdsRef.current.delete(table.id);
+        return;
+      }
+
       setPendingSyncCount((c) => c + 1);
 
       try {
@@ -736,7 +936,7 @@ export function ManagerBoard({
         });
         const json = await res.json();
         if (!res.ok) {
-          setData(prev);
+          commitDashboardSnapshot(prev);
           pushToast(json.error || "Could not start table", "rose");
           return;
         }
@@ -749,27 +949,58 @@ export function ManagerBoard({
                   activeSession: {
                     ...t.activeSession,
                     id: json.session.id,
+                    mode:
+                      json.session.mode === "pool" || json.session.mode === "snooker"
+                        ? json.session.mode
+                        : t.activeSession.mode,
+                    sessionNumber:
+                      typeof json.session.sessionNumber === "number"
+                        ? json.session.sessionNumber
+                        : t.activeSession.sessionNumber,
+                    framesPlayed:
+                      typeof json.session.framesPlayed === "number"
+                        ? json.session.framesPlayed
+                        : t.activeSession.framesPlayed,
                     ratePerMinutePaisa:
                       typeof json.session.ratePerMinutePaisa === "number"
                         ? json.session.ratePerMinutePaisa
                         : t.activeSession.ratePerMinutePaisa,
+                    ratePerFramePaisa:
+                      typeof json.session.ratePerFramePaisa === "number"
+                        ? json.session.ratePerFramePaisa
+                        : t.activeSession.ratePerFramePaisa,
                     startedAt: json.session.startedAt,
                     startedAtMs: json.session.startedAtMs ?? new Date(json.session.startedAt).getTime(),
                   },
                 }
               : t
           );
-          return recomputeSnapshotDerived(curr, reconciled);
+          const next = recomputeSnapshotDerived(curr, reconciled);
+          if (account.clubId) saveDashboardCache(account.clubId, next);
+          return next;
         });
       } catch {
-        setData(prev);
-        pushToast("Network error starting table", "rose");
+        // Network dropped mid-request: keep active table running offline & queue sync!
+        setIsOnline(false);
+        if (account.clubId) {
+          const q = enqueueOfflineMutation(account.clubId, {
+            type: "start_session",
+            tableId: table.id,
+            tempSessionId,
+            playerCount: 2,
+          });
+          setOfflineQueueCount(q.length);
+          pushToast("Offline — started locally on this device. Will sync when internet returns.", "amber");
+        } else {
+          commitDashboardSnapshot(prev);
+          pushToast("Network error starting table", "rose");
+        }
       } finally {
         inFlightTableIdsRef.current.delete(table.id);
         setPendingSyncCount((c) => Math.max(0, c - 1));
       }
     },
-    [pushToast]
+    [account.clubId, commitDashboardSnapshot, pushToast]
   );
 
   /**
@@ -783,10 +1014,14 @@ export function ManagerBoard({
       const sessionId = table.activeSession.id;
       const nowMs = Math.round(getSyncedNow());
       const elapsedSec = Math.max(0, Math.floor((nowMs - table.activeSession.startedAtMs) / 1000));
-      const optimisticBill = calculatePayAsYouGoBill(
-        { ratePerMinutePaisa: table.activeSession.ratePerMinutePaisa },
-        elapsedSec
-      );
+      const isPool = table.activeSession.mode === "pool";
+      const playCostPaisa = isPool
+        ? calculatePoolFrameBill(table.activeSession.ratePerFramePaisa, table.activeSession.framesPlayed)
+            .totalPaisa
+        : calculatePayAsYouGoBill({ ratePerMinutePaisa: table.activeSession.ratePerMinutePaisa }, elapsedSec)
+            .totalPaisa;
+      const menuSubtotalPaisa = calculateMenuSubtotalPaisa(table.activeSession.menuItems);
+      const grandTotalPaisa = playCostPaisa + menuSubtotalPaisa;
 
       const updatedTable: LiveTableCardData = {
         ...table,
@@ -797,18 +1032,36 @@ export function ManagerBoard({
           endRequestedAt: null,
           endedAt: new Date(nowMs).toISOString(),
           durationSeconds: elapsedSec,
-          currentAmountPaisa: optimisticBill.totalPaisa,
-          rawAmountPaisa: optimisticBill.rawChargePaisa,
+          playCostPaisa,
+          menuSubtotalPaisa,
+          currentAmountPaisa: grandTotalPaisa,
+          rawAmountPaisa: playCostPaisa,
         },
       };
 
       const nextTables = prev.tables.map((t) => (t.id === table.id ? updatedTable : t));
       inFlightTableIdsRef.current.add(table.id);
       setEndTarget(null);
-      setData(recomputeSnapshotDerived(prev, nextTables));
+      commitDashboardSnapshot(recomputeSnapshotDerived(prev, nextTables));
       if (!tvModeRef.current) {
         openSettleForTable(updatedTable);
       }
+
+      if (
+        ((typeof navigator !== "undefined" && !navigator.onLine) || sessionId.startsWith("opt_")) &&
+        account.clubId
+      ) {
+        const q = enqueueOfflineMutation(account.clubId, {
+          type: "end_session",
+          tableId: table.id,
+          sessionId,
+        });
+        setOfflineQueueCount(q.length);
+        setIsOnline(false);
+        inFlightTableIdsRef.current.delete(table.id);
+        return;
+      }
+
       setPendingSyncCount((c) => c + 1);
 
       try {
@@ -819,14 +1072,20 @@ export function ManagerBoard({
         });
         const json = await res.json();
         if (!res.ok) {
-          setData(prev);
+          commitDashboardSnapshot(prev);
           setSettleModal(null);
           pushToast(json.error || "Could not approve end game", "rose");
           return;
         }
         if (json.session) {
           const exactDuration = json.session.durationSeconds ?? elapsedSec;
-          const exactAmount = json.session.finalAmountPaisa ?? optimisticBill.totalPaisa;
+          const exactPlayFee =
+            typeof json.session.playFeePaisa === "number" ? json.session.playFeePaisa : playCostPaisa;
+          const exactMenuSub =
+            typeof json.session.menuSubtotalPaisa === "number"
+              ? json.session.menuSubtotalPaisa
+              : menuSubtotalPaisa;
+          const exactAmount = json.session.finalAmountPaisa ?? exactPlayFee + exactMenuSub;
           setData((curr) => {
             if (!curr) return curr;
             const reconciled = curr.tables.map((t) =>
@@ -840,12 +1099,16 @@ export function ManagerBoard({
                       endRequestedAt: null,
                       endedAt: json.session.endedAt,
                       durationSeconds: exactDuration,
+                      playCostPaisa: exactPlayFee,
+                      menuSubtotalPaisa: exactMenuSub,
                       currentAmountPaisa: exactAmount,
                     },
                   }
                 : t
             );
-            return recomputeSnapshotDerived(curr, reconciled);
+            const next = recomputeSnapshotDerived(curr, reconciled);
+            if (account.clubId) saveDashboardCache(account.clubId, next);
+            return next;
           });
           // Update displayed amount in-place WITHOUT closing or flickering the modal
           setSettleModal((curr) =>
@@ -856,7 +1119,10 @@ export function ManagerBoard({
                     ...curr.table,
                     activeSession: {
                       ...curr.table.activeSession,
+                      endedAt: json.session.endedAt ?? curr.table.activeSession.endedAt,
                       durationSeconds: exactDuration,
+                      playCostPaisa: exactPlayFee,
+                      menuSubtotalPaisa: exactMenuSub,
                       currentAmountPaisa: exactAmount,
                     },
                   },
@@ -865,15 +1131,26 @@ export function ManagerBoard({
           );
         }
       } catch {
-        setData(prev);
-        setSettleModal(null);
-        pushToast("Network error ending game", "rose");
+        setIsOnline(false);
+        if (account.clubId) {
+          const q = enqueueOfflineMutation(account.clubId, {
+            type: "end_session",
+            tableId: table.id,
+            sessionId,
+          });
+          setOfflineQueueCount(q.length);
+          pushToast("Offline — checkout saved on this device until internet returns.", "amber");
+        } else {
+          commitDashboardSnapshot(prev);
+          setSettleModal(null);
+          pushToast("Network error ending game", "rose");
+        }
       } finally {
         inFlightTableIdsRef.current.delete(table.id);
         setPendingSyncCount((c) => Math.max(0, c - 1));
       }
     },
-    [openSettleForTable, pushToast]
+    [account.clubId, commitDashboardSnapshot, openSettleForTable, pushToast]
   );
 
   /**
@@ -954,7 +1231,13 @@ export function ManagerBoard({
         tableId: target.id,
         tableName: target.name,
         tableNumber: target.tableNumber,
+        mode: target.activeSession.mode,
+        sessionNumber: target.activeSession.sessionNumber,
         playerCount: target.activeSession.playerCount,
+        framesPlayed: target.activeSession.framesPlayed,
+        menuItems: target.activeSession.menuItems,
+        menuSubtotalPaisa: target.activeSession.menuSubtotalPaisa,
+        playFeePaisa: target.activeSession.playCostPaisa,
         startedAt: target.activeSession.startedAt,
         endedAt: target.activeSession.endedAt || paidAtIso,
         durationSeconds: target.activeSession.durationSeconds,
@@ -979,8 +1262,25 @@ export function ManagerBoard({
       optimisticSnap.recentSettled = [optimisticSettledRecord, ...prev.recentSettled].slice(0, 30);
 
       inFlightTableIdsRef.current.add(target.id);
-      setData(optimisticSnap);
+      commitDashboardSnapshot(optimisticSnap);
       setSettleModal({ table: target, settledMethod: method });
+
+      if (
+        ((typeof navigator !== "undefined" && !navigator.onLine) || sessionId.startsWith("opt_")) &&
+        account.clubId
+      ) {
+        const q = enqueueOfflineMutation(account.clubId, {
+          type: "settle_session",
+          tableId: target.id,
+          sessionId,
+          method,
+        });
+        setOfflineQueueCount(q.length);
+        setIsOnline(false);
+        inFlightTableIdsRef.current.delete(target.id);
+        return;
+      }
+
       setPendingSyncCount((c) => c + 1);
 
       try {
@@ -991,7 +1291,7 @@ export function ManagerBoard({
         });
         const json = await res.json();
         if (!res.ok) {
-          setData(prev);
+          commitDashboardSnapshot(prev);
           setSettleModal({ table: target, settledMethod: null });
           pushToast(json.error || "Could not confirm payment", "rose");
           return;
@@ -1000,15 +1300,27 @@ export function ManagerBoard({
           void loadOverview();
         }
       } catch {
-        setData(prev);
-        setSettleModal({ table: target, settledMethod: null });
-        pushToast("Network error settling payment", "rose");
+        setIsOnline(false);
+        if (account.clubId) {
+          const q = enqueueOfflineMutation(account.clubId, {
+            type: "settle_session",
+            tableId: target.id,
+            sessionId,
+            method,
+          });
+          setOfflineQueueCount(q.length);
+          pushToast("Offline — payment saved on this device until internet returns.", "amber");
+        } else {
+          commitDashboardSnapshot(prev);
+          setSettleModal({ table: target, settledMethod: null });
+          pushToast("Network error settling payment", "rose");
+        }
       } finally {
         inFlightTableIdsRef.current.delete(target.id);
         setPendingSyncCount((c) => Math.max(0, c - 1));
       }
     },
-    [account.email, account.fullName, loadOverview, pushToast]
+    [account.clubId, account.email, account.fullName, commitDashboardSnapshot, loadOverview, pushToast]
   );
 
   /**
@@ -1028,7 +1340,22 @@ export function ManagerBoard({
           : t
       );
       inFlightTableIdsRef.current.add(table.id);
-      setData(recomputeSnapshotDerived(prev, nextTables));
+      commitDashboardSnapshot(recomputeSnapshotDerived(prev, nextTables));
+
+      if (
+        ((typeof navigator !== "undefined" && !navigator.onLine) || sessionId.startsWith("opt_")) &&
+        account.clubId
+      ) {
+        const q = enqueueOfflineMutation(account.clubId, {
+          type: "update_players",
+          tableId: table.id,
+          sessionId,
+          playerCount: next,
+        });
+        setOfflineQueueCount(q.length);
+        inFlightTableIdsRef.current.delete(table.id);
+        return;
+      }
 
       try {
         const res = await fetch(`/api/sessions/${sessionId}/players`, {
@@ -1037,18 +1364,236 @@ export function ManagerBoard({
           body: JSON.stringify({ playerCount: next }),
         });
         if (!res.ok) {
-          setData(prev);
+          commitDashboardSnapshot(prev);
           pushToast("Could not update player count", "rose");
         }
       } catch {
-        setData(prev);
-        pushToast("Network error updating players", "rose");
+        setIsOnline(false);
+        if (account.clubId) {
+          const q = enqueueOfflineMutation(account.clubId, {
+            type: "update_players",
+            tableId: table.id,
+            sessionId,
+            playerCount: next,
+          });
+          setOfflineQueueCount(q.length);
+        } else {
+          commitDashboardSnapshot(prev);
+          pushToast("Network error updating players", "rose");
+        }
       } finally {
         inFlightTableIdsRef.current.delete(table.id);
       }
     },
-    [pushToast]
+    [account.clubId, commitDashboardSnapshot, pushToast]
   );
+
+  /**
+   * OPTIMISTIC POOL FRAME COUNTER ADJUSTMENT (+1 Frame / -1 on card & checkout screen)
+   */
+  const handleAdjustFrames = useCallback(
+    async (table: LiveTableCardData, delta: number) => {
+      const prev = dataRef.current;
+      if (!prev || !table.activeSession) return;
+      const nextFrames = Math.min(999, Math.max(1, table.activeSession.framesPlayed + delta));
+      if (nextFrames === table.activeSession.framesPlayed) return;
+
+      const sessionId = table.activeSession.id;
+      const playCostPaisa = calculatePoolFrameBill(
+        table.activeSession.ratePerFramePaisa,
+        nextFrames
+      ).totalPaisa;
+      const menuSubtotalPaisa = table.activeSession.menuSubtotalPaisa;
+      const grandTotalPaisa = playCostPaisa + menuSubtotalPaisa;
+
+      const patchSession = (sess: NonNullable<LiveTableCardData["activeSession"]>) => ({
+        ...sess,
+        framesPlayed: nextFrames,
+        playCostPaisa,
+        currentAmountPaisa: grandTotalPaisa,
+        rawAmountPaisa: playCostPaisa,
+      });
+
+      const nextTables = prev.tables.map((t) =>
+        t.id === table.id && t.activeSession
+          ? { ...t, activeSession: patchSession(t.activeSession) }
+          : t
+      );
+
+      inFlightTableIdsRef.current.add(table.id);
+      commitDashboardSnapshot(recomputeSnapshotDerived(prev, nextTables));
+      setSettleModal((curr) =>
+        curr && curr.table.id === table.id && curr.table.activeSession && !curr.settledMethod
+          ? {
+              ...curr,
+              table: {
+                ...curr.table,
+                activeSession: patchSession(curr.table.activeSession),
+              },
+            }
+          : curr
+      );
+
+      if (
+        ((typeof navigator !== "undefined" && !navigator.onLine) || sessionId.startsWith("opt_")) &&
+        account.clubId
+      ) {
+        const q = enqueueOfflineMutation(account.clubId, {
+          type: "update_frames",
+          tableId: table.id,
+          sessionId,
+          framesPlayed: nextFrames,
+        });
+        setOfflineQueueCount(q.length);
+        setIsOnline(false);
+        inFlightTableIdsRef.current.delete(table.id);
+        return;
+      }
+
+      setPendingSyncCount((c) => c + 1);
+      try {
+        const res = await fetch(`/api/sessions/${sessionId}/frames`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ framesPlayed: nextFrames }),
+        });
+        if (!res.ok) {
+          commitDashboardSnapshot(prev);
+          pushToast("Could not update Pool frames", "rose");
+        }
+      } catch {
+        setIsOnline(false);
+        if (account.clubId) {
+          const q = enqueueOfflineMutation(account.clubId, {
+            type: "update_frames",
+            tableId: table.id,
+            sessionId,
+            framesPlayed: nextFrames,
+          });
+          setOfflineQueueCount(q.length);
+        } else {
+          commitDashboardSnapshot(prev);
+          pushToast("Network error updating frames", "rose");
+        }
+      } finally {
+        inFlightTableIdsRef.current.delete(table.id);
+        setPendingSyncCount((c) => Math.max(0, c - 1));
+      }
+    },
+    [account.clubId, commitDashboardSnapshot, pushToast]
+  );
+
+  /**
+   * OPTIMISTIC MENU BILLING UPDATE (Food, Drinks & Snacks saved immediately to session + Firestore/Offline Queue)
+   */
+  const handleSaveMenuItems = useCallback(
+    async (table: LiveTableCardData, nextItems: MenuBillItem[]) => {
+      const prev = dataRef.current;
+      if (!prev || !table.activeSession) return;
+
+      const sessionId = table.activeSession.id;
+      const menuSubtotalPaisa = calculateMenuSubtotalPaisa(nextItems);
+
+      const patchSession = (sess: NonNullable<LiveTableCardData["activeSession"]>) => {
+        const elapsedSec =
+          sess.status === "awaiting_payment"
+            ? sess.durationSeconds
+            : Math.max(0, Math.floor((getSyncedNow() - sess.startedAtMs) / 1000));
+        const playCostPaisa =
+          sess.status === "awaiting_payment"
+            ? sess.playCostPaisa
+            : sess.mode === "pool"
+            ? calculatePoolFrameBill(sess.ratePerFramePaisa, sess.framesPlayed).totalPaisa
+            : calculatePayAsYouGoBill({ ratePerMinutePaisa: sess.ratePerMinutePaisa }, elapsedSec)
+                .totalPaisa;
+        return {
+          ...sess,
+          menuItems: nextItems,
+          menuSubtotalPaisa,
+          playCostPaisa,
+          currentAmountPaisa: playCostPaisa + menuSubtotalPaisa,
+        };
+      };
+
+      const nextTables = prev.tables.map((t) =>
+        t.id === table.id && t.activeSession
+          ? { ...t, activeSession: patchSession(t.activeSession) }
+          : t
+      );
+
+      inFlightTableIdsRef.current.add(table.id);
+      commitDashboardSnapshot(recomputeSnapshotDerived(prev, nextTables));
+      setSettleModal((curr) =>
+        curr && curr.table.id === table.id && curr.table.activeSession && !curr.settledMethod
+          ? {
+              ...curr,
+              table: {
+                ...curr.table,
+                activeSession: patchSession(curr.table.activeSession),
+              },
+            }
+          : curr
+      );
+
+      if (
+        ((typeof navigator !== "undefined" && !navigator.onLine) || sessionId.startsWith("opt_")) &&
+        account.clubId
+      ) {
+        const q = enqueueOfflineMutation(account.clubId, {
+          type: "update_menu",
+          tableId: table.id,
+          sessionId,
+          items: nextItems,
+        });
+        setOfflineQueueCount(q.length);
+        setIsOnline(false);
+        inFlightTableIdsRef.current.delete(table.id);
+        return;
+      }
+
+      setPendingSyncCount((c) => c + 1);
+      try {
+        const res = await fetch(`/api/sessions/${sessionId}/menu`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            items: nextItems.map((item) => ({
+              id: item.id,
+              name: item.name,
+              qty: item.qty,
+              ratePaisa: item.ratePaisa,
+            })),
+          }),
+        });
+        if (!res.ok) {
+          commitDashboardSnapshot(prev);
+          pushToast("Could not save menu items", "rose");
+        }
+      } catch {
+        setIsOnline(false);
+        if (account.clubId) {
+          const q = enqueueOfflineMutation(account.clubId, {
+            type: "update_menu",
+            tableId: table.id,
+            sessionId,
+            items: nextItems,
+          });
+          setOfflineQueueCount(q.length);
+        } else {
+          commitDashboardSnapshot(prev);
+          pushToast("Network error saving menu items", "rose");
+        }
+      } finally {
+        inFlightTableIdsRef.current.delete(table.id);
+        setPendingSyncCount((c) => Math.max(0, c - 1));
+      }
+    },
+    [account.clubId, commitDashboardSnapshot, pushToast]
+  );
+
+  const handleOpenMenuModal = useCallback((table: LiveTableCardData) => {
+    setMenuModalTableId(table.id);
+  }, []);
 
   const showTableQr = useCallback(async (table: LiveTableCardData) => {
     if (table.customQrImage) {
@@ -1084,18 +1629,23 @@ export function ManagerBoard({
   }, [loadOverview]);
 
   // Apply confirmed Vault saves immediately to ManagerBoard state (zero refresh latency)
-  const handleVaultSnapshot = useCallback((nextConfig: HouseConfig, nextTables: LiveTableCardData[]) => {
-    setData((curr) => {
-      if (!curr) return curr;
-      return recomputeSnapshotDerived(
-        {
-          ...curr,
-          config: nextConfig,
-        },
-        nextTables
-      );
-    });
-  }, []);
+  const handleVaultSnapshot = useCallback(
+    (nextConfig: HouseConfig, nextTables: LiveTableCardData[]) => {
+      setData((curr) => {
+        if (!curr) return curr;
+        const next = recomputeSnapshotDerived(
+          {
+            ...curr,
+            config: nextConfig,
+          },
+          nextTables
+        );
+        if (account.clubId) saveDashboardCache(account.clubId, next);
+        return next;
+      });
+    },
+    [account.clubId]
+  );
 
   // Immediately patch uploaded/removed Payment QR in ManagerBoard state (~16ms, zero re-fetch)
   const handleVaultQrPatch = useCallback(
@@ -1116,13 +1666,19 @@ export function ManagerBoard({
   );
 
   const handleSignOut = useCallback(async () => {
-    await fetch("/api/accounts/logout", { method: "POST" });
+    clearVerifiedAccountCache(account.clubId);
+    await fetch("/api/accounts/logout", { method: "POST" }).catch(() => undefined);
     onLockedRef.current();
-  }, []);
+  }, [account.clubId]);
 
   const selectedModeMeta = useMemo(
     () => PAYMENT_QR_MODES.find((m) => m.method === selectedQrMethod) || PAYMENT_QR_MODES[0],
     [selectedQrMethod]
+  );
+
+  const menuModalTable = useMemo(
+    () => (menuModalTableId && data ? data.tables.find((t) => t.id === menuModalTableId) ?? null : null),
+    [data, menuModalTableId]
   );
 
   if (loading || !data) {
@@ -1134,6 +1690,12 @@ export function ManagerBoard({
   }
 
   const selectedQrHasImage = Boolean(data.config[selectedModeMeta.configKey]);
+  const snookerCount = data.tables.filter((t) => t.mode !== "pool").length;
+  const poolCount = data.tables.filter((t) => t.mode === "pool").length;
+  const visibleTables =
+    modeFilter === "all"
+      ? data.tables
+      : data.tables.filter((t) => (modeFilter === "pool" ? t.mode === "pool" : t.mode !== "pool"));
 
   const trialStatusText =
     account.subscriptionTier === "trial"
@@ -1145,9 +1707,9 @@ export function ManagerBoard({
       : null;
 
   return (
-    <div className="min-h-screen flex flex-col">
+    <div className="min-h-screen flex flex-col overflow-x-hidden">
       {/* Real-time Notification Toast Stack */}
-      <div className="fixed top-20 right-4 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none">
+      <div className="fixed top-20 right-3 left-3 sm:left-auto sm:right-4 z-50 flex flex-col gap-2 sm:max-w-sm pointer-events-none">
         {toasts.map((t) => (
           <div
             key={t.id}
@@ -1167,24 +1729,41 @@ export function ManagerBoard({
 
       {/* Top Header */}
       <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-slate-950/95">
-        <div className="mx-auto flex min-h-16 max-w-7xl flex-wrap items-center justify-between gap-2 px-4 py-2 sm:px-6 lg:px-8">
-          <div className="flex items-center gap-3 min-w-0">
-            <BrandLogo href="/" subtitle={data.config.clubName} />
-            <span
-              className={`hidden sm:inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium ${
-                pendingSyncCount > 0
-                  ? "bg-sky-500/15 text-sky-300 border border-sky-500/30"
+        <div className="mx-auto flex min-h-16 max-w-7xl flex-wrap items-center justify-between gap-2 px-3 sm:px-6 lg:px-8 py-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <BrandLogo href="/" subtitle="All-purpose app for snooker and pool houses" />
+            {!isOnline ? (
+              <span
+                className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-200"
+                title="Offline — unsynced bills stay only on this device until internet returns"
+              >
+                <WifiOff className="h-3 w-3 shrink-0" />
+                <span>Offline — saved on this device</span>
+              </span>
+            ) : (
+              <span
+                className={`hidden sm:inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium ${
+                  pendingSyncCount > 0 || offlineQueueCount > 0
+                    ? "bg-sky-500/15 text-sky-300 border border-sky-500/30"
+                    : realtimeLive
+                    ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                    : "bg-slate-800 text-slate-400 border border-slate-700"
+                }`}
+              >
+                <Radio className={`h-3 w-3 ${realtimeLive || pendingSyncCount > 0 ? "animate-pulse" : ""}`} />
+                {pendingSyncCount > 0 || offlineQueueCount > 0
+                  ? "Syncing..."
                   : realtimeLive
-                  ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
-                  : "bg-slate-800 text-slate-400 border border-slate-700"
-              }`}
-            >
-              <Radio className={`h-3 w-3 ${realtimeLive || pendingSyncCount > 0 ? "animate-pulse" : ""}`} />
-              {pendingSyncCount > 0 ? "Syncing..." : realtimeLive ? "Live Sync" : "Connected"}
-            </span>
+                  ? "Live Sync"
+                  : "Connected"}
+              </span>
+            )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+            {/* Install CuePay PWA button (shown when browser supports installation) */}
+            <InstallCuePayButton />
+
             {/* 3-Mode Theme Switcher (Dark / Gray / Light) */}
             <ThemeSwitcher compact />
 
@@ -1262,7 +1841,20 @@ export function ManagerBoard({
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+      <main className="flex-1 mx-auto w-full max-w-7xl px-3 sm:px-6 lg:px-8 py-5 sm:py-6 space-y-5 sm:space-y-6">
+        {/* Offline Mode Notice (only shown when offline or unsynced items remain on device) */}
+        {(!isOnline || offlineQueueCount > 0) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
+            <div className="flex items-center gap-2">
+              <WifiOff className="h-4 w-4 shrink-0 text-amber-300" />
+              <span>
+                <strong>Offline — saved on this device.</strong> Timers, Pool frame counters, and Menu Billing keep working smoothly. Unsynced bills stay only on this device until internet returns
+                {offlineQueueCount > 0 ? ` (${offlineQueueCount} pending)` : ""}.
+              </span>
+            </div>
+          </div>
+        )}
+
         {/* Subtle Staff Identity, Quick Payment QR Triggers & Trial/Paid Status Strip */}
         {!tvMode && (
           <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400">
@@ -1362,22 +1954,31 @@ export function ManagerBoard({
             </Card>
 
             <Card className="p-4">
-              <div className="text-xs text-slate-400">Default Rate</div>
-              <div className="mt-1 flex items-baseline gap-2">
-                <span className="text-2xl font-bold text-white tabular-nums">
-                  {formatNpr(data.config.ratePerMinutePaisa)}
+              <div className="text-xs text-slate-400">Default Rates</div>
+              <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <span className="text-xl sm:text-2xl font-bold text-white tabular-nums">
+                  {formatNpr(data.config.ratePerMinutePaisa)}/m
                 </span>
                 <span className="text-xs text-slate-400">
-                  / min ({formatNpr(data.config.hourlyRatePaisa)}/hr)
+                  • Pool {formatNpr(data.config.ratePerFramePaisa ?? DEFAULT_POOL_RATE_PER_FRAME_PAISA)}/fr
                 </span>
               </div>
               {(() => {
-                const customCount = data.tables.filter((t) => t.customRatePerMinutePaisa !== null).length;
+                const customCount = data.tables.filter(
+                  (t) =>
+                    t.mode === "pool"
+                      ? t.customRatePerFramePaisa !== null
+                      : t.customRatePerMinutePaisa !== null
+                ).length;
                 return customCount > 0 ? (
                   <div className="text-[11px] text-amber-300/90 mt-0.5">
                     {customCount} {customCount === 1 ? "table has" : "tables have"} custom rate
                   </div>
-                ) : null;
+                ) : (
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    {snookerCount} Snooker • {poolCount} Pool
+                  </div>
+                );
               })()}
             </Card>
           </div>
@@ -1420,15 +2021,42 @@ export function ManagerBoard({
           </div>
         )}
 
+        {/* Optional Mode Filter Strip when club has both Snooker & Pool tables */}
+        {!tvMode && snookerCount > 0 && poolCount > 0 && (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant={modeFilter === "all" ? "default" : "secondary"}
+              onClick={() => setModeFilter("all")}
+            >
+              All Tables ({data.tables.length})
+            </Button>
+            <Button
+              size="sm"
+              variant={modeFilter === "snooker" ? "default" : "secondary"}
+              onClick={() => setModeFilter("snooker")}
+            >
+              Snooker ({snookerCount})
+            </Button>
+            <Button
+              size="sm"
+              variant={modeFilter === "pool" ? "default" : "secondary"}
+              onClick={() => setModeFilter("pool")}
+            >
+              Pool ({poolCount})
+            </Button>
+          </div>
+        )}
+
         {/* Clean Responsive Live Table Grid (Memoized cards + isolated live timer leaves) */}
         <div
-          className={`grid gap-5 ${
+          className={`grid gap-4 sm:gap-5 ${
             tvMode
               ? "grid-cols-1 sm:grid-cols-2 xl:grid-cols-3"
               : "grid-cols-1 sm:grid-cols-2 lg:grid-cols-3"
           }`}
         >
-          {data.tables.map((t) => (
+          {visibleTables.map((t) => (
             <TableCard
               key={t.id}
               table={t}
@@ -1438,12 +2066,22 @@ export function ManagerBoard({
               onDismissEndRequest={handleDismissEndRequest}
               onOpenEndModal={handleOpenEndModal}
               onOpenSettleModal={openSettleForTable}
+              onOpenMenuModal={handleOpenMenuModal}
               onShowQr={showTableQr}
               onAdjustPlayers={handleAdjustPlayers}
+              onAdjustFrames={handleAdjustFrames}
             />
           ))}
         </div>
       </main>
+
+      {/* Menu Billing Pop-Up (Manual Close Only via × or Done — Zero Flickering) */}
+      <MenuBillingModal
+        open={Boolean(menuModalTable)}
+        table={menuModalTable}
+        onClose={() => setMenuModalTableId(null)}
+        onSaveMenuItems={handleSaveMenuItems}
+      />
 
       {/* Manager's Vault Drawer (No PIN Lock Inside, Manual Close Only via ×) */}
       <VaultDrawer
@@ -1510,8 +2148,9 @@ export function ManagerBoard({
       <Modal
         open={Boolean(settleModal)}
         onClose={() => setSettleModal(null)}
-        title={settleModal ? `Accept Payment — ${settleModal.table.name}` : "Accept Payment"}
-        description="Switch payment QR modes freely below. Confirm only after receiving payment."
+        title={settleModal ? `Checkout & Payment — ${settleModal.table.name}` : "Checkout & Payment"}
+        description="Review the itemized bill below. Switch payment QR modes freely — closes only via ×."
+        className="max-w-xl"
       >
         {settleModal?.table.activeSession && (
           <div className="space-y-5">
@@ -1532,24 +2171,33 @@ export function ManagerBoard({
               </div>
             ) : (
               <>
-                <div className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-5 text-center space-y-1">
-                  <div className="text-xs uppercase tracking-wider text-amber-200/80">Final Amount Due</div>
-                  <div className="text-4xl font-bold text-amber-300 tabular-nums">
-                    {formatNpr(settleModal.table.activeSession.currentAmountPaisa)}
-                  </div>
-                  <div className="text-xs text-slate-300 pt-1">
-                    Total Time:{" "}
-                    <strong>{formatDurationReadable(settleModal.table.activeSession.durationSeconds)}</strong> •{" "}
-                    {settleModal.table.activeSession.playerCount} players •{" "}
-                    <span className="text-emerald-300 font-semibold">
-                      {formatNpr(settleModal.table.activeSession.ratePerMinutePaisa)}/min
-                    </span>
-                  </div>
-                </div>
+                <CheckoutReceipt
+                  clubName={data.config.clubName}
+                  tableName={settleModal.table.name}
+                  mode={settleModal.table.activeSession.mode}
+                  sessionNumber={settleModal.table.activeSession.sessionNumber}
+                  dateTimeIso={
+                    settleModal.table.activeSession.endedAt || settleModal.table.activeSession.startedAt
+                  }
+                  durationSeconds={settleModal.table.activeSession.durationSeconds}
+                  ratePerMinutePaisa={settleModal.table.activeSession.ratePerMinutePaisa}
+                  framesPlayed={settleModal.table.activeSession.framesPlayed}
+                  ratePerFramePaisa={settleModal.table.activeSession.ratePerFramePaisa}
+                  menuItems={settleModal.table.activeSession.menuItems}
+                  menuSubtotalPaisa={settleModal.table.activeSession.menuSubtotalPaisa}
+                  playCostPaisa={settleModal.table.activeSession.playCostPaisa}
+                  grandTotalPaisa={settleModal.table.activeSession.currentAmountPaisa}
+                  onAdjustFrames={
+                    settleModal.table.activeSession.mode === "pool"
+                      ? (delta) => void handleAdjustFrames(settleModal.table, delta)
+                      : undefined
+                  }
+                  onEditMenu={() => setMenuModalTableId(settleModal.table.id)}
+                />
 
                 {/* Payment Mode Selector: Clicking eSewa QR / Khalti QR / Bank QR immediately displays that QR (NEVER closes modal) */}
                 <div className="space-y-3">
-                  <div className="grid grid-cols-3 gap-2">
+                  <div className="grid grid-cols-3 gap-1.5 sm:gap-2">
                     {PAYMENT_QR_MODES.map((m) => {
                       const Icon = m.icon;
                       const active = selectedQrMethod === m.method;
@@ -1558,12 +2206,12 @@ export function ManagerBoard({
                           key={m.method}
                           type="button"
                           onClick={() => setSelectedQrMethod(m.method)}
-                          className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
+                          className={`flex items-center justify-center gap-1 sm:gap-1.5 rounded-xl border px-2 sm:px-3 py-2 text-[11px] sm:text-xs font-semibold whitespace-nowrap transition-colors ${
                             active ? m.activeClass : m.idleClass
                           }`}
                         >
-                          <Icon className="h-3.5 w-3.5 shrink-0" />
-                          <span className="truncate">{m.shortLabel}</span>
+                          <Icon className="h-3.5 w-3.5 shrink-0 hidden sm:inline" />
+                          <span>{m.shortLabel}</span>
                         </button>
                       );
                     })}
@@ -1706,9 +2354,15 @@ export function ManagerBoard({
                 className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/70 p-3.5 text-sm"
               >
                 <div>
-                  <div className="font-semibold text-white">{b.tableName}</div>
+                  <div className="font-semibold text-white">
+                    {b.tableName} • Session #{Math.max(1, b.sessionNumber || 1)}
+                  </div>
                   <div className="text-xs text-slate-400">
-                    {formatDurationReadable(b.durationSeconds)} • {b.playerCount} players • {formatNepalTime(b.paidAt)}
+                    {b.mode === "pool"
+                      ? `${b.framesPlayed} ${b.framesPlayed === 1 ? "frame" : "frames"}`
+                      : formatDurationReadable(b.durationSeconds)}
+                    {b.menuSubtotalPaisa > 0 ? ` • Menu ${formatNpr(b.menuSubtotalPaisa)}` : ""} •{" "}
+                    {b.playerCount} players • {formatNepalTime(b.paidAt)}
                   </div>
                   {b.settledByName && (
                     <div className="text-[11px] text-slate-500">Confirmed by: {b.settledByName}</div>

@@ -18,9 +18,11 @@ interface PlayLandingData {
     tableCode: string;
     tableNumber: number;
     name: string;
+    mode?: "snooker" | "pool";
     status: "available" | "active" | "awaiting_payment";
     ratePerMinutePaisa: number;
     hourlyRatePaisa: number;
+    ratePerFramePaisa?: number;
   };
   resumableSessionId: string | null;
   isSessionOwner: boolean;
@@ -161,26 +163,50 @@ export default function PlayerQrLandingPage() {
               </div>
             )}
 
-            {/* Pay-As-You-Go Rate Box */}
+            {/* Rate Box (Snooker /min or Pool /frame) */}
             <div className="rounded-2xl border border-slate-800 bg-slate-950/75 p-5 space-y-3">
-              <div className="flex items-baseline justify-between">
-                <span className="text-xs font-medium uppercase tracking-wider text-slate-400">
-                  Pay-As-You-Go Rate
-                </span>
-                <div className="text-right">
-                  <span className="text-3xl font-bold text-emerald-400 tabular-nums">
-                    {formatNpr(data.table.ratePerMinutePaisa)}
-                  </span>
-                  <span className="text-xs text-slate-400"> / min</span>
-                </div>
-              </div>
+              {data.table.mode === "pool" ? (
+                <>
+                  <div className="flex items-baseline justify-between">
+                    <span className="text-xs font-medium uppercase tracking-wider text-slate-400">
+                      Pool Frame Rate
+                    </span>
+                    <div className="text-right">
+                      <span className="text-3xl font-bold text-sky-400 tabular-nums">
+                        {formatNpr(data.table.ratePerFramePaisa ?? 5000)}
+                      </span>
+                      <span className="text-xs text-slate-400"> / frame</span>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between border-t border-slate-800/80 pt-3 text-xs text-slate-300">
+                    <span>Billed per frame played</span>
+                    <span className="rounded-full bg-sky-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-sky-300">
+                      Pool Mode
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="flex items-baseline justify-between">
+                    <span className="text-xs font-medium uppercase tracking-wider text-slate-400">
+                      Pay-As-You-Go Rate
+                    </span>
+                    <div className="text-right">
+                      <span className="text-3xl font-bold text-emerald-400 tabular-nums">
+                        {formatNpr(data.table.ratePerMinutePaisa)}
+                      </span>
+                      <span className="text-xs text-slate-400"> / min</span>
+                    </div>
+                  </div>
 
-              <div className="flex items-center justify-between border-t border-slate-800/80 pt-3 text-xs text-slate-300">
-                <span>{formatNpr(data.table.hourlyRatePaisa)} / hour</span>
-                <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-300">
-                  No Minimum Fee
-                </span>
-              </div>
+                  <div className="flex items-center justify-between border-t border-slate-800/80 pt-3 text-xs text-slate-300">
+                    <span>{formatNpr(data.table.hourlyRatePaisa)} / hour</span>
+                    <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-300">
+                      No Minimum Fee
+                    </span>
+                  </div>
+                </>
+              )}
             </div>
 
             {startError && (
@@ -248,7 +274,7 @@ export default function PlayerQrLandingPage() {
       </div>
 
       <footer className="mt-8 text-center text-xs text-slate-500">
-        CuePay • Your Game. Your Time. Your Bill.
+        CuePay • All-purpose app for snooker and pool houses
       </footer>
     </div>
   );

@@ -23,6 +23,7 @@ export async function GET(
     return NextResponse.json({ error: "Table not found" }, { status: 404 });
   }
   const effectiveRpm = table.customRatePerMinutePaisa ?? config.ratePerMinutePaisa;
+  const effectiveRpf = table.customRatePerFramePaisa ?? config.ratePerFramePaisa;
 
   let activeSessionId: string | null = null;
   let isSessionOwner = false;
@@ -49,9 +50,11 @@ export async function GET(
       tableCode: table.tableCode,
       tableNumber: table.tableNumber,
       name: table.name,
+      mode: table.mode,
       status: table.status,
       ratePerMinutePaisa: effectiveRpm,
       hourlyRatePaisa: perMinuteToHourlyPaisa(effectiveRpm),
+      ratePerFramePaisa: effectiveRpf,
     },
     resumableSessionId: activeSessionId,
     isSessionOwner,

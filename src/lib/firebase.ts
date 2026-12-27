@@ -155,9 +155,11 @@ export async function syncTableToFirestore(
         tableNumber: table.tableNumber,
         tableCode: table.tableCode,
         name: table.name,
+        mode: table.mode,
         status: table.status,
         isVisible: table.isVisible,
         customRatePerMinutePaisa: table.customRatePerMinutePaisa,
+        customRatePerFramePaisa: table.customRatePerFramePaisa,
         ratePerMin:
           table.customRatePerMinutePaisa !== null
             ? paisaToRupees(table.customRatePerMinutePaisa)
@@ -165,6 +167,10 @@ export async function syncTableToFirestore(
         ratePerHr:
           table.customRatePerMinutePaisa !== null
             ? paisaToRupees(perMinuteToHourlyPaisa(table.customRatePerMinutePaisa))
+            : null,
+        ratePerFrame:
+          table.customRatePerFramePaisa !== null
+            ? paisaToRupees(table.customRatePerFramePaisa)
             : null,
         endRequestedAt: extra?.endRequestedAt ?? null,
         activeSessionId: extra?.activeSessionId ?? null,

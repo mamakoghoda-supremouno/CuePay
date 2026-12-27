@@ -1,5 +1,12 @@
 import { getClubConfig, getStore, newId } from "@/lib/db";
-import { calculatePayAsYouGoBill, hourlyToPerMinutePaisa, perMinuteToHourlyPaisa } from "@/lib/billing";
+import {
+  calculateMenuSubtotalPaisa,
+  calculatePayAsYouGoBill,
+  calculatePoolFrameBill,
+  hourlyToPerMinutePaisa,
+  normalizeMenuItems,
+  perMinuteToHourlyPaisa,
+} from "@/lib/billing";
 import { randomToken, sha256 } from "@/lib/crypto";
 import { emitHouseEvent } from "@/lib/realtime";
 import { formatNepalDate, rupeesToPaisa } from "@/lib/money";
@@ -9,9 +16,11 @@ import type {
   HouseAccount,
   HouseConfig,
   LiveTableCardData,
+  MenuBillItem,
   SettledBillRecord,
   SettlementMethod,
   SnookerTable,
+  TableMode,
   TableSession,
   ThemeMode,
 } from "@/lib/types";
@@ -31,6 +40,37 @@ export class HouseEngineError extends Error {
 
 export function buildTableQrPath(clubSlug: string, tableCode: string): string {
   return `/play/${clubSlug}/${tableCode}`;
+}
+
+function computeSessionCharges(sess: TableSession, elapsedSeconds: number) {
+  const menuItems = sess.menuItems || [];
+  const menuSubtotalPaisa = calculateMenuSubtotalPaisa(menuItems);
+  const isPool = sess.mode === "pool";
+  const computedPlayFeePaisa = isPool
+    ? calculatePoolFrameBill(sess.ratePerFramePaisa, sess.framesPlayed).totalPaisa
+    : calculatePayAsYouGoBill({ ratePerMinutePaisa: sess.ratePerMinutePaisa }, elapsedSeconds).totalPaisa;
+
+  const breakdownText = isPool
+    ? calculatePoolFrameBill(sess.ratePerFramePaisa, sess.framesPlayed).breakdownText
+    : calculatePayAsYouGoBill({ ratePerMinutePaisa: sess.ratePerMinutePaisa }, elapsedSeconds).breakdownText;
+
+  const playCostPaisa =
+    sess.status !== "active" && sess.playFeePaisa !== null
+      ? sess.playFeePaisa
+      : computedPlayFeePaisa;
+
+  const totalPaisa =
+    sess.status !== "active" && sess.finalAmountPaisa !== null
+      ? sess.finalAmountPaisa
+      : playCostPaisa + menuSubtotalPaisa;
+
+  return {
+    menuItems,
+    menuSubtotalPaisa,
+    playCostPaisa,
+    totalPaisa,
+    breakdownText,
+  };
 }
 
 export async function getDashboardSnapshot(clubId: string, serverNow = new Date()) {
@@ -58,6 +98,7 @@ export async function getDashboardSnapshot(clubId: string, serverNow = new Date(
 
   const tables: LiveTableCardData[] = clubTables.map((t) => {
     const effectiveRpm = t.customRatePerMinutePaisa ?? config.ratePerMinutePaisa;
+    const effectiveRpf = t.customRatePerFramePaisa ?? config.ratePerFramePaisa;
     const sess = openByTable.get(t.id) || null;
     const qrPath = buildTableQrPath(config.clubSlug, t.tableCode);
 
@@ -68,28 +109,27 @@ export async function getDashboardSnapshot(clubId: string, serverNow = new Date(
           ? sess.durationSeconds
           : Math.max(0, Math.floor((serverNow.getTime() - sess.startedAtMs) / 1000));
 
-      const bill = calculatePayAsYouGoBill(
-        {
-          ratePerMinutePaisa: sess.ratePerMinutePaisa,
-        },
-        elapsedSeconds
-      );
+      const charges = computeSessionCharges(sess, elapsedSeconds);
 
       activeSession = {
         id: sess.id,
         status: sess.status,
+        mode: sess.mode,
+        sessionNumber: sess.sessionNumber,
         playerCount: sess.playerCount,
         ratePerMinutePaisa: sess.ratePerMinutePaisa,
+        ratePerFramePaisa: sess.ratePerFramePaisa,
+        framesPlayed: sess.framesPlayed,
+        menuItems: charges.menuItems,
+        menuSubtotalPaisa: charges.menuSubtotalPaisa,
+        playCostPaisa: charges.playCostPaisa,
         startedAt: sess.startedAt,
         startedAtMs: sess.startedAtMs,
         endRequestedAt: sess.endRequestedAt,
         endedAt: sess.endedAt,
         durationSeconds: elapsedSeconds,
-        currentAmountPaisa:
-          sess.status === "awaiting_payment" && sess.finalAmountPaisa !== null
-            ? sess.finalAmountPaisa
-            : bill.totalPaisa,
-        rawAmountPaisa: bill.rawChargePaisa,
+        currentAmountPaisa: charges.totalPaisa,
+        rawAmountPaisa: charges.playCostPaisa,
       };
     }
 
@@ -97,6 +137,7 @@ export async function getDashboardSnapshot(clubId: string, serverNow = new Date(
       ...t,
       effectiveRatePerMinutePaisa: effectiveRpm,
       effectiveHourlyRatePaisa: perMinuteToHourlyPaisa(effectiveRpm),
+      effectiveRatePerFramePaisa: effectiveRpf,
       qrPath,
       qrFullUrl: `${baseUrl}${qrPath}`,
       activeSession,
@@ -137,16 +178,25 @@ export async function getDashboardSnapshot(clubId: string, serverNow = new Date(
 
   const recentSettled: SettledBillRecord[] = paidSessions.slice(0, 25).map((s) => {
     const tbl = tablesById.get(s.tableId);
+    const menuSub = s.menuSubtotalPaisa ?? calculateMenuSubtotalPaisa(s.menuItems);
+    const finalAmt = s.finalAmountPaisa ?? 0;
+    const playFee = s.playFeePaisa ?? Math.max(0, finalAmt - menuSub);
     return {
       id: s.id,
       tableId: s.tableId,
       tableNumber: tbl?.tableNumber ?? 0,
       tableName: tbl?.name ?? "Table",
+      mode: s.mode,
+      sessionNumber: s.sessionNumber,
       playerCount: s.playerCount,
+      framesPlayed: s.framesPlayed,
+      menuItems: s.menuItems || [],
+      menuSubtotalPaisa: menuSub,
+      playFeePaisa: playFee,
       startedAt: s.startedAt,
       endedAt: s.endedAt,
       durationSeconds: s.durationSeconds ?? 0,
-      finalAmountPaisa: s.finalAmountPaisa ?? 0,
+      finalAmountPaisa: finalAmt,
       paymentMethod: s.paymentMethod || "cash",
       settledByName: s.settledByName,
       paidAt: s.paidAt!,
@@ -206,11 +256,11 @@ export async function startTableSession(params: {
     throw new HouseEngineError("Table not found", 404, "TABLE_NOT_FOUND");
   }
 
-  const [config, existingOpen] = await Promise.all([
+  const [config, clubSessions] = await Promise.all([
     configFromClubId && configFromClubId.id === table.clubId
       ? Promise.resolve(configFromClubId)
       : store.getClubById(table.clubId),
-    store.getOpenSessionForTable(table.id),
+    store.listClubSessions(table.clubId),
   ]);
   if (!config) {
     throw new HouseEngineError("Club workspace not found", 404, "CLUB_NOT_FOUND");
@@ -227,11 +277,15 @@ export async function startTableSession(params: {
     );
   }
 
+  const tableSessions = clubSessions.filter((s) => s.tableId === table.id);
+  const existingOpen = tableSessions.find((s) => s.status === "active" || s.status === "awaiting_payment");
   if (existingOpen) {
     throw new HouseEngineError(`${table.name} was just started by someone else`, 409, "CONCURRENT_START");
   }
 
   const effectiveRpm = table.customRatePerMinutePaisa ?? config.ratePerMinutePaisa;
+  const effectiveRpf = table.customRatePerFramePaisa ?? config.ratePerFramePaisa;
+  const sessionNumber = tableSessions.length + 1;
   const sessionId = newId("sess");
   const rawToken = randomToken(24);
   const tokenHash = sha256(rawToken);
@@ -246,8 +300,15 @@ export async function startTableSession(params: {
       tableId: table.id,
       sessionTokenHash: tokenHash,
       status: "active",
+      mode: table.mode,
+      sessionNumber,
       playerCount: safePlayers,
       ratePerMinutePaisa: effectiveRpm,
+      ratePerFramePaisa: effectiveRpf,
+      framesPlayed: 1,
+      menuItems: [],
+      menuSubtotalPaisa: 0,
+      playFeePaisa: null,
       startedAt: nowIso,
       startedAtMs,
       endRequestedAt: null,
@@ -414,7 +475,12 @@ export async function endTableSession(params: {
   }
 
   const durationSeconds = Math.max(0, Math.floor((now.getTime() - session.startedAtMs) / 1000));
-  const bill = calculatePayAsYouGoBill({ ratePerMinutePaisa: session.ratePerMinutePaisa }, durationSeconds);
+  const menuSubtotalPaisa = calculateMenuSubtotalPaisa(session.menuItems);
+  const playFeePaisa =
+    session.mode === "pool"
+      ? calculatePoolFrameBill(session.ratePerFramePaisa, session.framesPlayed).totalPaisa
+      : calculatePayAsYouGoBill({ ratePerMinutePaisa: session.ratePerMinutePaisa }, durationSeconds).totalPaisa;
+  const finalAmountPaisa = playFeePaisa + menuSubtotalPaisa;
 
   const [updatedSession, updatedTable] = await Promise.all([
     store.updateSession(
@@ -424,7 +490,9 @@ export async function endTableSession(params: {
         endRequestedAt: null,
         endedAt: now.toISOString(),
         durationSeconds,
-        finalAmountPaisa: bill.totalPaisa,
+        playFeePaisa,
+        menuSubtotalPaisa,
+        finalAmountPaisa,
       },
       session
     ),
@@ -482,14 +550,27 @@ export async function settleTablePayment(params: {
   }
 
   let durationSeconds = session.durationSeconds;
+  let playFeePaisa = session.playFeePaisa;
+  const menuSubtotalPaisa = calculateMenuSubtotalPaisa(session.menuItems);
   let finalAmountPaisa = session.finalAmountPaisa;
   let endedAt = session.endedAt;
 
   if (session.status === "active") {
     endedAt = now.toISOString();
     durationSeconds = Math.max(0, Math.floor((now.getTime() - session.startedAtMs) / 1000));
-    const bill = calculatePayAsYouGoBill({ ratePerMinutePaisa: session.ratePerMinutePaisa }, durationSeconds);
-    finalAmountPaisa = bill.totalPaisa;
+    playFeePaisa =
+      session.mode === "pool"
+        ? calculatePoolFrameBill(session.ratePerFramePaisa, session.framesPlayed).totalPaisa
+        : calculatePayAsYouGoBill({ ratePerMinutePaisa: session.ratePerMinutePaisa }, durationSeconds).totalPaisa;
+    finalAmountPaisa = playFeePaisa + menuSubtotalPaisa;
+  } else {
+    if (playFeePaisa === null) {
+      playFeePaisa =
+        session.mode === "pool"
+          ? calculatePoolFrameBill(session.ratePerFramePaisa, session.framesPlayed).totalPaisa
+          : calculatePayAsYouGoBill({ ratePerMinutePaisa: session.ratePerMinutePaisa }, durationSeconds ?? 0).totalPaisa;
+    }
+    finalAmountPaisa = playFeePaisa + menuSubtotalPaisa;
   }
 
   const settledByLabel = params.settledBy
@@ -504,6 +585,8 @@ export async function settleTablePayment(params: {
         endRequestedAt: null,
         endedAt,
         durationSeconds: durationSeconds ?? 0,
+        playFeePaisa,
+        menuSubtotalPaisa,
         finalAmountPaisa: finalAmountPaisa ?? 0,
         paymentMethod: params.method,
         settledByAccountId: params.settledBy?.id ?? null,
@@ -551,6 +634,80 @@ export async function updateSessionPlayerCount(
   return updated;
 }
 
+export async function updateSessionFrames(
+  clubId: string,
+  sessionId: string,
+  framesPlayed: number
+): Promise<TableSession> {
+  const safeFrames = Math.min(999, Math.max(1, Math.floor(framesPlayed)));
+  const store = getStore();
+  const session = await store.getSessionById(sessionId);
+  if (!session || session.clubId !== clubId) {
+    throw new HouseEngineError("Session not found in your club", 404, "SESSION_NOT_FOUND");
+  }
+  if (session.status === "paid") {
+    throw new HouseEngineError("Cannot update frames on a settled session", 409, "SESSION_PAID");
+  }
+
+  const patch: { framesPlayed: number; playFeePaisa?: number; finalAmountPaisa?: number } = {
+    framesPlayed: safeFrames,
+  };
+  if (session.status === "awaiting_payment" && session.mode === "pool") {
+    const playFeePaisa = calculatePoolFrameBill(session.ratePerFramePaisa, safeFrames).totalPaisa;
+    const menuSubtotalPaisa = calculateMenuSubtotalPaisa(session.menuItems);
+    patch.playFeePaisa = playFeePaisa;
+    patch.finalAmountPaisa = playFeePaisa + menuSubtotalPaisa;
+  }
+
+  const updated = await store.updateSession(sessionId, patch, session);
+  emitHouseEvent("table_updated", { clubId, tableId: updated.tableId, sessionId: updated.id });
+  return updated;
+}
+
+export async function updateSessionMenuItems(
+  clubId: string,
+  sessionId: string,
+  items: Array<{ id?: string; name: string; qty: number; ratePaisa: number }>
+): Promise<TableSession> {
+  const store = getStore();
+  const session = await store.getSessionById(sessionId);
+  if (!session || session.clubId !== clubId) {
+    throw new HouseEngineError("Session not found in your club", 404, "SESSION_NOT_FOUND");
+  }
+  if (session.status === "paid") {
+    throw new HouseEngineError("Cannot modify menu items on a settled session", 409, "SESSION_PAID");
+  }
+
+  const menuItems: MenuBillItem[] = normalizeMenuItems(items);
+  const menuSubtotalPaisa = calculateMenuSubtotalPaisa(menuItems);
+
+  const patch: {
+    menuItems: MenuBillItem[];
+    menuSubtotalPaisa: number;
+    playFeePaisa?: number;
+    finalAmountPaisa?: number;
+  } = {
+    menuItems,
+    menuSubtotalPaisa,
+  };
+
+  if (session.status === "awaiting_payment") {
+    const playFeePaisa =
+      session.playFeePaisa !== null
+        ? session.playFeePaisa
+        : session.mode === "pool"
+        ? calculatePoolFrameBill(session.ratePerFramePaisa, session.framesPlayed).totalPaisa
+        : calculatePayAsYouGoBill({ ratePerMinutePaisa: session.ratePerMinutePaisa }, session.durationSeconds ?? 0)
+            .totalPaisa;
+    patch.playFeePaisa = playFeePaisa;
+    patch.finalAmountPaisa = playFeePaisa + menuSubtotalPaisa;
+  }
+
+  const updated = await store.updateSession(sessionId, patch, session);
+  emitHouseEvent("table_updated", { clubId, tableId: updated.tableId, sessionId: updated.id });
+  return updated;
+}
+
 export async function getLivePlayerSession(sessionId: string, serverNow = new Date()) {
   const store = getStore();
   const session = await store.getSessionById(sessionId);
@@ -566,7 +723,7 @@ export async function getLivePlayerSession(sessionId: string, serverNow = new Da
       ? session.durationSeconds
       : Math.max(0, Math.floor((serverNow.getTime() - session.startedAtMs) / 1000));
 
-  const bill = calculatePayAsYouGoBill({ ratePerMinutePaisa: session.ratePerMinutePaisa }, elapsedSeconds);
+  const charges = computeSessionCharges(session, elapsedSeconds);
 
   const { sessionTokenHash: _hidden, ...safeSession } = session;
   void _hidden;
@@ -586,16 +743,17 @@ export async function getLivePlayerSession(sessionId: string, serverNow = new Da
       tableCode: table.tableCode,
       tableNumber: table.tableNumber,
       name: table.name,
+      mode: table.mode,
       status: table.status,
     },
     session: safeSession,
     elapsedSeconds,
     bill: {
-      ...bill,
-      totalPaisa:
-        session.status !== "active" && session.finalAmountPaisa !== null
-          ? session.finalAmountPaisa
-          : bill.totalPaisa,
+      rawChargePaisa: charges.playCostPaisa,
+      playCostPaisa: charges.playCostPaisa,
+      menuSubtotalPaisa: charges.menuSubtotalPaisa,
+      totalPaisa: charges.totalPaisa,
+      breakdownText: charges.breakdownText,
     },
   };
 }
@@ -609,9 +767,12 @@ export async function updateClubThemeMode(clubId: string, theme: ThemeMode): Pro
 export interface TableConfigUpdateInput {
   tableId: string;
   name?: string;
+  mode?: TableMode;
   customRatePerMinutePaisa?: number | null;
+  customRatePerFramePaisa?: number | null;
   ratePerMin?: number | null;
   ratePerHr?: number | null;
+  ratePerFrame?: number | null;
   customQrImage?: string | null;
 }
 
@@ -634,12 +795,26 @@ function resolveCustomRatePaisa(input: {
   return undefined;
 }
 
+function resolveCustomRatePerFramePaisa(input: {
+  customRatePerFramePaisa?: number | null;
+  ratePerFrame?: number | null;
+}): number | null | undefined {
+  if (input.customRatePerFramePaisa !== undefined) {
+    return input.customRatePerFramePaisa;
+  }
+  if (input.ratePerFrame !== undefined) {
+    return input.ratePerFrame === null ? null : rupeesToPaisa(Math.max(0, input.ratePerFrame));
+  }
+  return undefined;
+}
+
 export async function updateVaultSettings(
   clubId: string,
   input: {
     clubName?: string;
     activeTableCount?: number;
     ratePerMinutePaisa?: number;
+    ratePerFramePaisa?: number;
     esewaQrImage?: string | null;
     khaltiQrImage?: string | null;
     bankQrImage?: string | null;
@@ -671,6 +846,7 @@ export async function updateVaultSettings(
     clubSlug: nextSlug,
     activeTableCount: input.activeTableCount,
     ratePerMinutePaisa: input.ratePerMinutePaisa,
+    ratePerFramePaisa: input.ratePerFramePaisa,
     esewaQrImage: input.esewaQrImage,
     khaltiQrImage: input.khaltiQrImage,
     bankQrImage: input.bankQrImage,
@@ -688,7 +864,7 @@ export async function updateVaultSettings(
     await Promise.all(postOps);
   }
 
-  // Apply per-table custom names/rates and/or reset all tables to club default rate
+  // Apply per-table custom names/modes/rates and/or reset all tables to club default rate
   if (input.applyDefaultRateToAll || (input.tables && input.tables.length > 0)) {
     const clubTables = await store.listClubTables(clubId, true);
     const byIdOrCode = new Map<string, SnookerTable>();
@@ -697,12 +873,25 @@ export async function updateVaultSettings(
       byIdOrCode.set(t.tableCode, t);
     }
 
-    const patchByTableId = new Map<string, { table: SnookerTable; name?: string; customRate?: number | null }>();
+    const patchByTableId = new Map<
+      string,
+      {
+        table: SnookerTable;
+        name?: string;
+        mode?: TableMode;
+        customRate?: number | null;
+        customFrameRate?: number | null;
+      }
+    >();
 
     if (input.applyDefaultRateToAll) {
       for (const t of clubTables) {
-        if (t.customRatePerMinutePaisa !== null) {
-          patchByTableId.set(t.id, { table: t, customRate: null });
+        if (t.customRatePerMinutePaisa !== null || t.customRatePerFramePaisa !== null) {
+          patchByTableId.set(t.id, {
+            table: t,
+            customRate: null,
+            customFrameRate: null,
+          });
         }
       }
     }
@@ -716,10 +905,17 @@ export async function updateVaultSettings(
         if (trimmedName) {
           prev.name = trimmedName;
         }
+        if (item.mode) {
+          prev.mode = item.mode;
+        }
         if (!input.applyDefaultRateToAll) {
           const resolvedRate = resolveCustomRatePaisa(item);
           if (resolvedRate !== undefined) {
             prev.customRate = resolvedRate;
+          }
+          const resolvedFrameRate = resolveCustomRatePerFramePaisa(item);
+          if (resolvedFrameRate !== undefined) {
+            prev.customFrameRate = resolvedFrameRate;
           }
         }
         patchByTableId.set(target.id, prev);
@@ -729,11 +925,13 @@ export async function updateVaultSettings(
     if (patchByTableId.size > 0) {
       await store.batchUpdateTables(
         clubId,
-        Array.from(patchByTableId.values()).map(({ table, name, customRate }) => ({
+        Array.from(patchByTableId.values()).map(({ table, name, mode, customRate, customFrameRate }) => ({
           tableId: table.id,
           patch: {
             name,
+            mode,
             customRatePerMinutePaisa: customRate,
+            customRatePerFramePaisa: customFrameRate,
           },
           knownTable: table,
         }))
@@ -755,12 +953,15 @@ export async function updateTableConfig(
     throw new HouseEngineError("Table not found in your club", 404, "TABLE_NOT_FOUND");
   }
   const resolvedRate = resolveCustomRatePaisa(input);
+  const resolvedFrameRate = resolveCustomRatePerFramePaisa(input);
   const updated = await store.updateTable(
     clubId,
     existing.id,
     {
       name: input.name?.trim() || undefined,
+      mode: input.mode,
       customRatePerMinutePaisa: resolvedRate,
+      customRatePerFramePaisa: resolvedFrameRate,
       customQrImage: input.customQrImage,
     },
     undefined,
@@ -793,7 +994,9 @@ export async function updateTablesBatchConfig(
     tableId: string;
     patch: {
       name?: string;
+      mode?: TableMode;
       customRatePerMinutePaisa?: number | null;
+      customRatePerFramePaisa?: number | null;
       customQrImage?: string | null;
     };
     knownTable: SnookerTable;
@@ -805,11 +1008,14 @@ export async function updateTablesBatchConfig(
       throw new HouseEngineError(`Table not found in your club: ${item.tableId}`, 404, "TABLE_NOT_FOUND");
     }
     const resolvedRate = resolveCustomRatePaisa(item);
+    const resolvedFrameRate = resolveCustomRatePerFramePaisa(item);
     entries.push({
       tableId: existing.id,
       patch: {
         name: item.name?.trim() || undefined,
+        mode: item.mode,
         customRatePerMinutePaisa: resolvedRate,
+        customRatePerFramePaisa: resolvedFrameRate,
         customQrImage: item.customQrImage,
       },
       knownTable: existing,

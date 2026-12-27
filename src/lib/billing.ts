@@ -1,4 +1,79 @@
 import { formatNpr } from "@/lib/money";
+import type { MenuBillItem } from "@/lib/types";
+
+export const DEFAULT_POOL_RATE_PER_FRAME_PAISA = 5000; // Rs. 50 / frame
+
+export const MENU_SUGGESTIONS: readonly string[] = [
+  "Momo (Veg)",
+  "Momo (Buff)",
+  "Momo (Chicken)",
+  "Chowmein (Veg)",
+  "Chowmein (Chicken)",
+  "Sausage",
+  "French Fries",
+  "Tea (Milk)",
+  "Black Tea",
+  "Coffee",
+  "Cold Drink / Coke",
+  "Mineral Water",
+  "Energy Drink",
+  "Cigarette (Stick)",
+  "Khaini / Paan",
+] as const;
+
+export interface PoolFrameBillResult {
+  framesPlayed: number;
+  ratePerFramePaisa: number;
+  totalPaisa: number;
+  breakdownText: string;
+}
+
+export function calculatePoolFrameBill(
+  ratePerFramePaisa: number,
+  framesPlayed: number
+): PoolFrameBillResult {
+  const safeFrames = Math.max(1, Math.floor(Number.isFinite(framesPlayed) ? framesPlayed : 1));
+  const safeRate = Math.max(0, Math.round(Number.isFinite(ratePerFramePaisa) ? ratePerFramePaisa : 0));
+  const totalPaisa = Math.round(safeFrames * safeRate);
+  return {
+    framesPlayed: safeFrames,
+    ratePerFramePaisa: safeRate,
+    totalPaisa,
+    breakdownText: `${safeFrames} ${safeFrames === 1 ? "frame" : "frames"} × ${formatNpr(safeRate)}/frame`,
+  };
+}
+
+export function normalizeMenuItems(
+  items: Array<{ id?: string; name: string; qty: number; ratePaisa: number }> | null | undefined
+): MenuBillItem[] {
+  if (!Array.isArray(items)) return [];
+  const clean: MenuBillItem[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const raw = items[i];
+    const name = String(raw?.name ?? "").trim();
+    if (!name) continue;
+    const qty = Math.max(1, Math.min(999, Math.floor(Number(raw.qty) || 1)));
+    const ratePaisa = Math.max(0, Math.round(Number(raw.ratePaisa) || 0));
+    const amountPaisa = Math.round(qty * ratePaisa);
+    clean.push({
+      id: raw.id && String(raw.id).trim() ? String(raw.id).trim() : `item_${i + 1}`,
+      name,
+      qty,
+      ratePaisa,
+      amountPaisa,
+    });
+  }
+  return clean;
+}
+
+export function calculateMenuSubtotalPaisa(items: MenuBillItem[] | null | undefined): number {
+  if (!Array.isArray(items) || items.length === 0) return 0;
+  return items.reduce((sum, item) => {
+    const qty = Math.max(0, Math.floor(Number(item.qty) || 0));
+    const rate = Math.max(0, Math.round(Number(item.ratePaisa) || 0));
+    return sum + Math.round(qty * rate);
+  }, 0);
+}
 
 export interface PayAsYouGoPricingInput {
   /** Primary rate in integer paisa per minute (e.g. 500 paisa = Rs. 5/min = Rs. 300/hr) */

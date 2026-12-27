@@ -138,6 +138,7 @@ function initializeSchema(db: NodeDatabaseSync) {
       club_name TEXT NOT NULL,
       active_table_count INTEGER NOT NULL DEFAULT 5 CHECK (active_table_count >= 1 AND active_table_count <= 50),
       rate_per_minute_paisa INTEGER NOT NULL DEFAULT 500 CHECK (rate_per_minute_paisa >= 0),
+      rate_per_frame_paisa INTEGER NOT NULL DEFAULT 5000 CHECK (rate_per_frame_paisa >= 0),
       esewa_qr_image TEXT,
       khalti_qr_image TEXT,
       bank_qr_image TEXT,
@@ -178,9 +179,11 @@ function initializeSchema(db: NodeDatabaseSync) {
       table_number INTEGER NOT NULL,
       table_code TEXT NOT NULL,
       name TEXT NOT NULL,
+      mode TEXT NOT NULL CHECK (mode IN ('snooker', 'pool')) DEFAULT 'snooker',
       status TEXT NOT NULL CHECK (status IN ('available', 'active', 'awaiting_payment')) DEFAULT 'available',
       is_visible INTEGER NOT NULL DEFAULT 1,
       custom_rate_per_minute_paisa INTEGER,
+      custom_rate_per_frame_paisa INTEGER,
       custom_qr_image TEXT,
       updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
       UNIQUE(club_id, table_number),
@@ -195,8 +198,15 @@ function initializeSchema(db: NodeDatabaseSync) {
       table_id TEXT NOT NULL REFERENCES house_tables(id) ON DELETE CASCADE,
       session_token_hash TEXT NOT NULL,
       status TEXT NOT NULL CHECK (status IN ('active', 'awaiting_payment', 'paid')) DEFAULT 'active',
+      mode TEXT NOT NULL CHECK (mode IN ('snooker', 'pool')) DEFAULT 'snooker',
+      session_number INTEGER NOT NULL DEFAULT 1,
       player_count INTEGER NOT NULL DEFAULT 2 CHECK (player_count >= 1 AND player_count <= 20),
       rate_per_minute_paisa INTEGER NOT NULL,
+      rate_per_frame_paisa INTEGER NOT NULL DEFAULT 5000,
+      frames_played INTEGER NOT NULL DEFAULT 1,
+      menu_items_json TEXT NOT NULL DEFAULT '[]',
+      menu_subtotal_paisa INTEGER NOT NULL DEFAULT 0,
+      play_fee_paisa INTEGER,
       started_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
       started_at_ms INTEGER,
       end_requested_at TEXT,
@@ -234,12 +244,22 @@ function initializeSchema(db: NodeDatabaseSync) {
     CREATE INDEX IF NOT EXISTS idx_email_otps_lookup ON email_otps(lower(email), purpose, created_at DESC);
   `);
 
+  ensureColumn(db, "house_clubs", "rate_per_frame_paisa", "INTEGER NOT NULL DEFAULT 5000");
   ensureColumn(db, "house_clubs", "esewa_qr_image", "TEXT");
   ensureColumn(db, "house_clubs", "khalti_qr_image", "TEXT");
   ensureColumn(db, "house_clubs", "bank_qr_image", "TEXT");
   ensureColumn(db, "house_accounts", "password_set", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn(db, "house_accounts", "session_version", "INTEGER NOT NULL DEFAULT 1");
   ensureColumn(db, "house_accounts", "subscription_tier", "TEXT NOT NULL DEFAULT 'none'");
+  ensureColumn(db, "house_tables", "mode", "TEXT NOT NULL DEFAULT 'snooker'");
+  ensureColumn(db, "house_tables", "custom_rate_per_frame_paisa", "INTEGER");
+  ensureColumn(db, "house_sessions", "mode", "TEXT NOT NULL DEFAULT 'snooker'");
+  ensureColumn(db, "house_sessions", "session_number", "INTEGER NOT NULL DEFAULT 1");
+  ensureColumn(db, "house_sessions", "rate_per_frame_paisa", "INTEGER NOT NULL DEFAULT 5000");
+  ensureColumn(db, "house_sessions", "frames_played", "INTEGER NOT NULL DEFAULT 1");
+  ensureColumn(db, "house_sessions", "menu_items_json", "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, "house_sessions", "menu_subtotal_paisa", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(db, "house_sessions", "play_fee_paisa", "INTEGER");
   ensureColumn(db, "house_sessions", "started_at_ms", "INTEGER");
   ensureColumn(db, "house_sessions", "end_requested_at", "TEXT");
 }

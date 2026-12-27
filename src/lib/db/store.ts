@@ -17,12 +17,14 @@ import type {
   AccountStatus,
   HouseAccount,
   HouseConfig,
+  MenuBillItem,
   OtpPurpose,
   SessionLiveStatus,
   SettlementMethod,
   SnookerTable,
   SubscriptionTier,
   TableLiveStatus,
+  TableMode,
   TableSession,
   ThemeMode,
 } from "@/lib/types";
@@ -73,6 +75,7 @@ export interface ClubPatch {
   clubSlug?: string;
   activeTableCount?: number;
   ratePerMinutePaisa?: number;
+  ratePerFramePaisa?: number;
   esewaQrImage?: string | null;
   khaltiQrImage?: string | null;
   bankQrImage?: string | null;
@@ -81,15 +84,21 @@ export interface ClubPatch {
 
 export interface TablePatch {
   name?: string;
+  mode?: TableMode;
   status?: TableLiveStatus;
   isVisible?: boolean;
   customRatePerMinutePaisa?: number | null;
+  customRatePerFramePaisa?: number | null;
   customQrImage?: string | null;
 }
 
 export interface SessionPatch {
   status?: SessionLiveStatus;
   playerCount?: number;
+  framesPlayed?: number;
+  menuItems?: MenuBillItem[];
+  menuSubtotalPaisa?: number;
+  playFeePaisa?: number | null;
   endRequestedAt?: string | null;
   endedAt?: string | null;
   durationSeconds?: number | null;
@@ -394,6 +403,7 @@ const sqliteStore: DataStore = {
             club_slug = COALESCE(?, club_slug),
             active_table_count = COALESCE(?, active_table_count),
             rate_per_minute_paisa = COALESCE(?, rate_per_minute_paisa),
+            rate_per_frame_paisa = COALESCE(?, rate_per_frame_paisa),
             esewa_qr_image = CASE WHEN ? = 1 THEN ? ELSE esewa_qr_image END,
             khalti_qr_image = CASE WHEN ? = 1 THEN ? ELSE khalti_qr_image END,
             bank_qr_image = CASE WHEN ? = 1 THEN ? ELSE bank_qr_image END,
@@ -405,6 +415,7 @@ const sqliteStore: DataStore = {
         patch.clubSlug ?? null,
         patch.activeTableCount ?? null,
         patch.ratePerMinutePaisa ?? null,
+        patch.ratePerFramePaisa ?? null,
         patch.esewaQrImage !== undefined ? 1 : 0,
         patch.esewaQrImage ?? null,
         patch.khaltiQrImage !== undefined ? 1 : 0,
@@ -454,18 +465,23 @@ const sqliteStore: DataStore = {
       db.prepare(`
         UPDATE house_tables
         SET name = COALESCE(?, name),
+            mode = COALESCE(?, mode),
             status = COALESCE(?, status),
             is_visible = COALESCE(?, is_visible),
             custom_rate_per_minute_paisa = CASE WHEN ? = 1 THEN ? ELSE custom_rate_per_minute_paisa END,
+            custom_rate_per_frame_paisa = CASE WHEN ? = 1 THEN ? ELSE custom_rate_per_frame_paisa END,
             custom_qr_image = CASE WHEN ? = 1 THEN ? ELSE custom_qr_image END,
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
         WHERE id = ? AND club_id = ?
       `).run(
         patch.name ?? null,
+        patch.mode ?? null,
         patch.status ?? null,
         patch.isVisible !== undefined ? (patch.isVisible ? 1 : 0) : null,
         patch.customRatePerMinutePaisa !== undefined ? 1 : 0,
         patch.customRatePerMinutePaisa ?? null,
+        patch.customRatePerFramePaisa !== undefined ? 1 : 0,
+        patch.customRatePerFramePaisa ?? null,
         patch.customQrImage !== undefined ? 1 : 0,
         patch.customQrImage ?? null,
         tableId,
@@ -483,9 +499,11 @@ const sqliteStore: DataStore = {
       const stmt = db.prepare(`
         UPDATE house_tables
         SET name = COALESCE(?, name),
+            mode = COALESCE(?, mode),
             status = COALESCE(?, status),
             is_visible = COALESCE(?, is_visible),
             custom_rate_per_minute_paisa = CASE WHEN ? = 1 THEN ? ELSE custom_rate_per_minute_paisa END,
+            custom_rate_per_frame_paisa = CASE WHEN ? = 1 THEN ? ELSE custom_rate_per_frame_paisa END,
             custom_qr_image = CASE WHEN ? = 1 THEN ? ELSE custom_qr_image END,
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
         WHERE id = ? AND club_id = ?
@@ -495,10 +513,13 @@ const sqliteStore: DataStore = {
       for (const { tableId, patch } of entries) {
         stmt.run(
           patch.name ?? null,
+          patch.mode ?? null,
           patch.status ?? null,
           patch.isVisible !== undefined ? (patch.isVisible ? 1 : 0) : null,
           patch.customRatePerMinutePaisa !== undefined ? 1 : 0,
           patch.customRatePerMinutePaisa ?? null,
+          patch.customRatePerFramePaisa !== undefined ? 1 : 0,
+          patch.customRatePerFramePaisa ?? null,
           patch.customQrImage !== undefined ? 1 : 0,
           patch.customQrImage ?? null,
           tableId,
@@ -565,17 +586,25 @@ const sqliteStore: DataStore = {
     return withTransaction((db) => {
       db.prepare(`
         INSERT INTO house_sessions (
-          id, club_id, table_id, session_token_hash, status, player_count,
-          rate_per_minute_paisa, started_at, started_at_ms, end_requested_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          id, club_id, table_id, session_token_hash, status, mode, session_number, player_count,
+          rate_per_minute_paisa, rate_per_frame_paisa, frames_played, menu_items_json, menu_subtotal_paisa,
+          play_fee_paisa, started_at, started_at_ms, end_requested_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         session.id,
         session.clubId,
         session.tableId,
         session.sessionTokenHash,
         session.status,
+        session.mode,
+        session.sessionNumber,
         session.playerCount,
         session.ratePerMinutePaisa,
+        session.ratePerFramePaisa,
+        session.framesPlayed,
+        JSON.stringify(session.menuItems || []),
+        session.menuSubtotalPaisa ?? 0,
+        session.playFeePaisa ?? null,
         session.startedAt,
         session.startedAtMs,
         session.endRequestedAt
@@ -592,6 +621,10 @@ const sqliteStore: DataStore = {
         UPDATE house_sessions
         SET status = COALESCE(?, status),
             player_count = COALESCE(?, player_count),
+            frames_played = COALESCE(?, frames_played),
+            menu_items_json = CASE WHEN ? = 1 THEN ? ELSE menu_items_json END,
+            menu_subtotal_paisa = COALESCE(?, menu_subtotal_paisa),
+            play_fee_paisa = CASE WHEN ? = 1 THEN ? ELSE play_fee_paisa END,
             end_requested_at = CASE WHEN ? = 1 THEN ? ELSE end_requested_at END,
             ended_at = CASE WHEN ? = 1 THEN ? ELSE ended_at END,
             duration_seconds = CASE WHEN ? = 1 THEN ? ELSE duration_seconds END,
@@ -605,6 +638,12 @@ const sqliteStore: DataStore = {
       `).run(
         patch.status ?? null,
         patch.playerCount ?? null,
+        patch.framesPlayed ?? null,
+        patch.menuItems !== undefined ? 1 : 0,
+        patch.menuItems !== undefined ? JSON.stringify(patch.menuItems) : null,
+        patch.menuSubtotalPaisa ?? null,
+        patch.playFeePaisa !== undefined ? 1 : 0,
+        patch.playFeePaisa ?? null,
         patch.endRequestedAt !== undefined ? 1 : 0,
         patch.endRequestedAt ?? null,
         patch.endedAt !== undefined ? 1 : 0,

@@ -162,6 +162,21 @@ export const updatePlayersSchema = z.object({
   playerCount: z.number().int().min(1).max(20),
 });
 
+export const updateFramesSchema = z.object({
+  framesPlayed: z.number().int().min(1).max(999),
+});
+
+export const menuBillItemSchema = z.object({
+  id: z.string().trim().min(1).max(80).optional(),
+  name: z.string().trim().min(1, "Item name cannot be empty").max(80),
+  qty: z.number().int().min(1).max(999),
+  ratePaisa: z.number().int().min(0).max(50_000_000),
+});
+
+export const updateMenuSchema = z.object({
+  items: z.array(menuBillItemSchema).max(200),
+});
+
 export const themeSchema = z.object({
   theme: z.enum(["dark", "gray", "light"]),
 });
@@ -171,9 +186,12 @@ export const MAX_CLUB_TABLES = 50;
 export const tableConfigSchema = z.object({
   tableId: z.string().min(1),
   name: z.string().trim().min(1, "Table name cannot be empty").max(60).optional(),
+  mode: z.enum(["snooker", "pool"]).optional(),
   customRatePerMinutePaisa: z.number().int().min(0).max(500_000).nullable().optional(),
+  customRatePerFramePaisa: z.number().int().min(0).max(5_000_000).nullable().optional(),
   ratePerMin: z.number().finite().min(0).max(5_000).nullable().optional(),
   ratePerHr: z.number().finite().min(0).max(300_000).nullable().optional(),
+  ratePerFrame: z.number().finite().min(0).max(50_000).nullable().optional(),
   customQrImage: z.string().max(4_000_000).nullable().optional(),
 });
 
@@ -193,6 +211,7 @@ export const vaultConfigSchema = z.object({
     .max(MAX_CLUB_TABLES, `Number of tables cannot exceed ${MAX_CLUB_TABLES}`)
     .optional(),
   ratePerMinutePaisa: z.number().int().min(0).max(500_000).optional(),
+  ratePerFramePaisa: z.number().int().min(0).max(5_000_000).optional(),
   esewaQrImage: z.string().max(4_000_000).nullable().optional(),
   khaltiQrImage: z.string().max(4_000_000).nullable().optional(),
   bankQrImage: z.string().max(4_000_000).nullable().optional(),
@@ -203,9 +222,12 @@ export const vaultConfigSchema = z.object({
       z.object({
         tableId: z.string().min(1),
         name: z.string().trim().min(1, "Table name cannot be empty").max(60).optional(),
+        mode: z.enum(["snooker", "pool"]).optional(),
         customRatePerMinutePaisa: z.number().int().min(0).max(500_000).nullable().optional(),
+        customRatePerFramePaisa: z.number().int().min(0).max(5_000_000).nullable().optional(),
         ratePerMin: z.number().finite().min(0).max(5_000).nullable().optional(),
         ratePerHr: z.number().finite().min(0).max(300_000).nullable().optional(),
+        ratePerFrame: z.number().finite().min(0).max(50_000).nullable().optional(),
       })
     )
     .max(MAX_CLUB_TABLES)
