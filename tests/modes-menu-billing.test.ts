@@ -17,9 +17,11 @@ import {
 import { resolveTableBillingType } from "@/lib/billing";
 import { rupeesToPaisa } from "@/lib/money";
 import {
+  detectPushDeviceType,
   removeClubPushSubscription,
   saveClubPushSubscription,
   sendClubPushNotification,
+  summarizePushSubscriptions,
 } from "@/lib/push";
 
 describe("CuePay Snooker/Pool Modes, Frame Billing & Menu Billing", () => {
@@ -327,23 +329,53 @@ describe("CuePay Snooker/Pool Modes, Frame Billing & Menu Billing", () => {
     expect(ended2.session.finalAmountPaisa).toBe(rupeesToPaisa(360)); // 3 frames * NPR 120/frame
   });
 
-  it("saves, lists, and deletes club push subscriptions cleanly", async () => {
+  it("saves, tags mobile vs desktop, lists, and deletes club push subscriptions cleanly", async () => {
     const { clubId } = await createApprovedClub();
-    const endpoint = "https://fcm.googleapis.com/fcm/send/test-device-token-123";
+    const mobileEndpoint = "https://fcm.googleapis.com/fcm/send/mobile-device-token-123";
+    const desktopEndpoint = "https://fcm.googleapis.com/fcm/send/desktop-device-token-456";
+
+    expect(
+      detectPushDeviceType("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/125.0 Mobile Safari/537.36")
+    ).toBe("mobile");
+    expect(
+      detectPushDeviceType("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36")
+    ).toBe("desktop");
 
     await saveClubPushSubscription({
       clubId,
       accountId: "mgr_1",
-      endpoint,
+      endpoint: mobileEndpoint,
       keys: { p256dh: "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U", auth: "tBHItJI5svbpez7KI4CCXg" },
-      userAgent: "TestBrowser/1.0",
+      userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8) Mobile Safari/537.36",
+    });
+
+    await saveClubPushSubscription({
+      clubId,
+      accountId: "mgr_1",
+      endpoint: desktopEndpoint,
+      keys: { p256dh: "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U", auth: "tBHItJI5svbpez7KI4CCXg" },
+      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/125.0 Safari/537.36",
+    });
+
+    // Upsert/refresh mobile subscription preserves single mobile doc with updated timestamp
+    await saveClubPushSubscription({
+      clubId,
+      accountId: "mgr_1",
+      endpoint: mobileEndpoint,
+      keys: { p256dh: "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U", auth: "tBHItJI5svbpez7KI4CCXg" },
+      deviceType: "mobile",
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) Mobile/15E148",
     });
 
     const listed = await getStore().listClubPushSubscriptions(clubId);
-    expect(listed).toHaveLength(1);
-    expect(listed[0].endpoint).toBe(endpoint);
+    expect(listed).toHaveLength(2);
+    const summary = summarizePushSubscriptions(listed);
+    expect(summary.total).toBe(2);
+    expect(summary.mobileCount).toBe(1);
+    expect(summary.desktopCount).toBe(1);
 
-    await removeClubPushSubscription(clubId, endpoint);
+    await removeClubPushSubscription(clubId, mobileEndpoint);
+    await removeClubPushSubscription(clubId, desktopEndpoint);
     const afterDelete = await getStore().listClubPushSubscriptions(clubId);
     expect(afterDelete).toHaveLength(0);
 
@@ -351,8 +383,11 @@ describe("CuePay Snooker/Pool Modes, Frame Billing & Menu Billing", () => {
     const dispatchRes = await sendClubPushNotification(clubId, {
       title: "CuePay — End Game Request",
       body: "Table 2 (Pool) requested to end game • Bill: Rs. 100",
+      eventType: "end",
     });
     expect(dispatchRes.total).toBe(0);
+    expect(dispatchRes.mobileTotal).toBe(0);
+    expect(dispatchRes.desktopTotal).toBe(0);
     expect(dispatchRes.sent).toBe(0);
   });
 

@@ -901,7 +901,15 @@ export const firestoreStore: DataStore = {
 
   async savePushSubscription(sub: PushSubscriptionRecord) {
     const db = requireFirestore();
-    await setDoc(doc(db, "clubs", sub.clubId, "push_subscriptions", sub.id), sub, { merge: true });
+    await setDoc(
+      doc(db, "clubs", sub.clubId, "push_subscriptions", sub.id),
+      {
+        ...sub,
+        deviceType: sub.deviceType === "mobile" ? "mobile" : "desktop",
+        updatedAt: sub.updatedAt || new Date().toISOString(),
+      },
+      { merge: true }
+    );
   },
 
   async listClubPushSubscriptions(clubId: string) {
@@ -912,6 +920,14 @@ export const firestoreStore: DataStore = {
       const raw = d.data() as Record<string, unknown>;
       const keys = (raw.keys || {}) as Record<string, unknown>;
       if (!raw.endpoint || !keys.p256dh || !keys.auth) continue;
+      const ua = raw.userAgent ? String(raw.userAgent) : null;
+      const rawType = raw.deviceType ? String(raw.deviceType) : "";
+      const deviceType: "mobile" | "desktop" =
+        rawType === "mobile" || rawType === "desktop"
+          ? rawType
+          : ua && /android|iphone|ipad|ipod|mobile|blackberry|iemobile|opera mini|webos|windows phone|tablet/i.test(ua)
+          ? "mobile"
+          : "desktop";
       items.push({
         id: d.id,
         clubId: String(raw.clubId || clubId),
@@ -921,7 +937,8 @@ export const firestoreStore: DataStore = {
           p256dh: String(keys.p256dh),
           auth: String(keys.auth),
         },
-        userAgent: raw.userAgent ? String(raw.userAgent) : null,
+        deviceType,
+        userAgent: ua,
         createdAt: String(raw.createdAt || new Date().toISOString()),
         updatedAt: String(raw.updatedAt || new Date().toISOString()),
       });

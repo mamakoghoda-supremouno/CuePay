@@ -10,8 +10,10 @@ import {
   Download,
   ExternalLink,
   KeyRound,
+  Monitor,
   Printer,
   QrCode,
+  RefreshCw,
   Save,
   Sliders,
   Smartphone,
@@ -370,6 +372,7 @@ export const VaultDrawer = React.memo(function VaultDrawer({
   // Push Notification status inside Vault Alerts tab
   const [pushStatus, setPushStatus] = useState<PushStatusResult | null>(null);
   const [pushBusy, setPushBusy] = useState(false);
+  const [resubscribingPush, setResubscribingPush] = useState(false);
   const [testingPush, setTestingPush] = useState(false);
 
   // Clean Top Controls ONLY: House / Club Name + Number of Tables
@@ -859,11 +862,23 @@ export const VaultDrawer = React.memo(function VaultDrawer({
     setPushBusy(true);
     setMsg(null);
     try {
-      const res = await enableDevicePushNotifications();
+      const res = await enableDevicePushNotifications({ forceResubscribe: false });
       notify(res.ok ? "ok" : "err", res.message);
       await refreshPushStatus();
     } finally {
       setPushBusy(false);
+    }
+  }
+
+  async function handleResubscribeDevice() {
+    setResubscribingPush(true);
+    setMsg(null);
+    try {
+      const res = await enableDevicePushNotifications({ forceResubscribe: true });
+      notify(res.ok ? "ok" : "err", res.message);
+      await refreshPushStatus();
+    } finally {
+      setResubscribingPush(false);
     }
   }
 
@@ -1110,10 +1125,70 @@ export const VaultDrawer = React.memo(function VaultDrawer({
                       <BellRing className="h-4 w-4 text-emerald-400" /> Push Notifications &amp; Sound
                     </h3>
                     <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-                      Receive real OS-level notifications and an audible chime on every installed phone or desktop whenever a player taps <strong>End Game</strong> from a table QR — even when CuePay is in the background.
+                      Receive instant high-priority OS notifications and an audible chime on every subscribed phone or desktop whenever a game <strong>Starts</strong> or a player requests <strong>End Game</strong> — even when CuePay is closed.
                     </p>
                   </div>
                   <ThemeSwitcher />
+                </div>
+
+                <div className="grid gap-2.5 sm:grid-cols-2">
+                  <div
+                    id="vaultMobileSubCountCard"
+                    className="rounded-xl border border-slate-800 bg-slate-900/80 p-3.5 text-xs flex items-center justify-between gap-3"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-400">
+                        <Smartphone className="h-4 w-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="font-medium text-slate-200">Mobile devices subscribed</div>
+                        <div className="text-[11px] text-slate-400">
+                          {pushStatus?.deviceType === "mobile"
+                            ? "This phone is detected as Mobile"
+                            : "Open CuePay on your phone to subscribe"}
+                        </div>
+                      </div>
+                    </div>
+                    <span
+                      id="vaultMobileSubCount"
+                      className={`inline-flex h-8 min-w-[2.25rem] shrink-0 items-center justify-center rounded-lg border px-2.5 font-mono text-sm font-bold ${
+                        (pushStatus?.mobileSubscriptionCount ?? 0) > 0
+                          ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+                          : "border-slate-700 bg-slate-800 text-slate-300"
+                      }`}
+                    >
+                      {pushStatus?.mobileSubscriptionCount ?? 0}
+                    </span>
+                  </div>
+
+                  <div
+                    id="vaultDesktopSubCountCard"
+                    className="rounded-xl border border-slate-800 bg-slate-900/80 p-3.5 text-xs flex items-center justify-between gap-3"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-sky-500/30 bg-sky-500/10 text-sky-400">
+                        <Monitor className="h-4 w-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="font-medium text-slate-200">Desktop devices subscribed</div>
+                        <div className="text-[11px] text-slate-400">
+                          {pushStatus?.deviceType === "desktop"
+                            ? "This browser is detected as Desktop"
+                            : "Counter PC / laptop browsers"}
+                        </div>
+                      </div>
+                    </div>
+                    <span
+                      id="vaultDesktopSubCount"
+                      className={`inline-flex h-8 min-w-[2.25rem] shrink-0 items-center justify-center rounded-lg border px-2.5 font-mono text-sm font-bold ${
+                        (pushStatus?.desktopSubscriptionCount ?? 0) > 0
+                          ? "border-sky-500/45 bg-sky-500/15 text-sky-300"
+                          : "border-slate-700 bg-slate-800 text-slate-300"
+                      }`}
+                    >
+                      {pushStatus?.desktopSubscriptionCount ?? 0}
+                    </span>
+                  </div>
                 </div>
 
                 <div className="grid gap-2.5 sm:grid-cols-3">
@@ -1132,7 +1207,7 @@ export const VaultDrawer = React.memo(function VaultDrawer({
                     </span>
                   </div>
                   <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3 text-xs space-y-1">
-                    <div className="text-slate-400">Device subscribed</div>
+                    <div className="text-slate-400">This device subscribed</div>
                     <div className="flex items-center gap-2">
                       <span
                         className={`inline-flex rounded-full border px-2 py-0.5 font-semibold ${
@@ -1144,7 +1219,7 @@ export const VaultDrawer = React.memo(function VaultDrawer({
                         {pushStatus?.subscribed ? "Yes" : "No"}
                       </span>
                       <span className="text-[11px] text-slate-400 font-mono">
-                        ({pushStatus?.subscriptionCount ?? 0} saved)
+                        ({pushStatus?.subscriptionCount ?? 0} total)
                       </span>
                     </div>
                   </div>
@@ -1171,7 +1246,7 @@ export const VaultDrawer = React.memo(function VaultDrawer({
                 <div className="flex flex-wrap gap-2.5">
                   <Button
                     type="button"
-                    disabled={pushBusy}
+                    disabled={pushBusy || resubscribingPush}
                     onClick={handleEnableNotifications}
                     className="flex-1 sm:flex-initial"
                   >
@@ -1179,8 +1254,18 @@ export const VaultDrawer = React.memo(function VaultDrawer({
                     {pushBusy
                       ? "Enabling..."
                       : pushStatus?.permission === "granted" && pushStatus.subscribed
-                      ? "Notifications Enabled (Re-sync)"
+                      ? "Notifications Enabled"
                       : "Enable Notifications"}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={pushBusy || resubscribingPush}
+                    onClick={handleResubscribeDevice}
+                    className="flex-1 sm:flex-initial"
+                  >
+                    <RefreshCw className={`h-4 w-4 text-emerald-400 ${resubscribingPush ? "animate-spin" : ""}`} />
+                    {resubscribingPush ? "Refreshing..." : "Refresh / Re-subscribe This Device"}
                   </Button>
                   <Button
                     type="button"
@@ -1286,9 +1371,15 @@ export const VaultDrawer = React.memo(function VaultDrawer({
                             </div>
                           </div>
 
-                          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12 sm:items-end">
-                            <div className="sm:col-span-3">
-                              <Label htmlFor={`vaultTableName-${row.tableNumber}`} className="text-[11px]">
+                          <div
+                            data-vault-table-row={row.tableNumber}
+                            className="grid grid-cols-1 gap-2.5 items-end sm:grid-cols-2 md:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.08fr)_92px]"
+                          >
+                            <div className="min-w-0">
+                              <Label
+                                htmlFor={`vaultTableName-${row.tableNumber}`}
+                                className="text-[11px] leading-none whitespace-nowrap"
+                              >
                                 Table Name
                               </Label>
                               <Input
@@ -1302,8 +1393,11 @@ export const VaultDrawer = React.memo(function VaultDrawer({
                               />
                             </div>
 
-                            <div className="sm:col-span-3">
-                              <Label htmlFor={`vaultTableType-${row.tableNumber}`} className="text-[11px]">
+                            <div className="min-w-0">
+                              <Label
+                                htmlFor={`vaultTableType-${row.tableNumber}`}
+                                className="text-[11px] leading-none whitespace-nowrap"
+                              >
                                 Table Type
                               </Label>
                               <Select
@@ -1324,51 +1418,55 @@ export const VaultDrawer = React.memo(function VaultDrawer({
                               </Select>
                             </div>
 
-                            <div className="grid grid-cols-2 gap-2.5 sm:col-span-4">
-                              <div>
-                                <Label htmlFor={`vaultTableRateMin-${row.tableNumber}`} className="text-[11px]">
-                                  Rate / min (NPR)
-                                </Label>
-                                <Input
-                                  id={`vaultTableRateMin-${row.tableNumber}`}
-                                  type="text"
-                                  inputMode="decimal"
-                                  value={row.ratePerMinStr}
-                                  onChange={(e) => handleTableRateMinChange(row.id, e.target.value)}
-                                  placeholder="Empty"
-                                  aria-label={`Table ${row.tableNumber} Rate per Minute`}
-                                  className="h-10 font-mono text-sm text-emerald-300"
-                                />
-                              </div>
-
-                              <div>
-                                <Label htmlFor={`vaultTableRateFrame-${row.tableNumber}`} className="text-[11px]">
-                                  Rate / frame (NPR)
-                                </Label>
-                                <Input
-                                  id={`vaultTableRateFrame-${row.tableNumber}`}
-                                  type="text"
-                                  inputMode="decimal"
-                                  value={row.ratePerFrameStr}
-                                  onChange={(e) => handleTableRateFrameChange(row.id, e.target.value)}
-                                  placeholder="Empty"
-                                  aria-label={`Table ${row.tableNumber} Rate per Frame`}
-                                  className="h-10 font-mono text-sm text-amber-300"
-                                />
-                              </div>
+                            <div className="min-w-0">
+                              <Label
+                                htmlFor={`vaultTableRateMin-${row.tableNumber}`}
+                                className="text-[11px] leading-none whitespace-nowrap"
+                              >
+                                Rate/min (NPR)
+                              </Label>
+                              <Input
+                                id={`vaultTableRateMin-${row.tableNumber}`}
+                                type="text"
+                                inputMode="decimal"
+                                value={row.ratePerMinStr}
+                                onChange={(e) => handleTableRateMinChange(row.id, e.target.value)}
+                                placeholder="Empty"
+                                aria-label={`Table ${row.tableNumber} Rate per Minute`}
+                                className="h-10 font-mono text-sm text-emerald-300"
+                              />
                             </div>
 
-                            <div className="sm:col-span-2">
+                            <div className="min-w-0">
+                              <Label
+                                htmlFor={`vaultTableRateFrame-${row.tableNumber}`}
+                                className="text-[11px] leading-none whitespace-nowrap"
+                              >
+                                Rate/frame (NPR)
+                              </Label>
+                              <Input
+                                id={`vaultTableRateFrame-${row.tableNumber}`}
+                                type="text"
+                                inputMode="decimal"
+                                value={row.ratePerFrameStr}
+                                onChange={(e) => handleTableRateFrameChange(row.id, e.target.value)}
+                                placeholder="Empty"
+                                aria-label={`Table ${row.tableNumber} Rate per Frame`}
+                                className="h-10 font-mono text-sm text-amber-300"
+                              />
+                            </div>
+
+                            <div className="sm:col-span-2 md:col-span-1">
                               <Button
                                 id={`vaultTableSave-${row.tableNumber}`}
-                                size="sm"
+                                size="default"
                                 variant={rowDirty ? "default" : "secondary"}
-                                className="h-10 w-full"
+                                className="h-10 w-full rounded-xl px-3 text-xs"
                                 disabled={anyBulkBusy}
                                 onClick={() => saveSingleTableRow(row)}
                                 aria-label={`Save Table ${row.tableNumber}`}
                               >
-                                <Save className="h-3.5 w-3.5" />
+                                <Save className="h-3.5 w-3.5 shrink-0" />
                                 {isRowSaving ? "Saving..." : "Save"}
                               </Button>
                             </div>

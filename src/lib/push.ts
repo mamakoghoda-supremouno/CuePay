@@ -1,15 +1,49 @@
 import * as webpushNamespace from "web-push";
 import { sha256 } from "@/lib/crypto";
 import { getStore } from "@/lib/db";
-import type { PushSubscriptionRecord } from "@/lib/types";
+import type { PushDeviceType, PushSubscriptionRecord } from "@/lib/types";
 
 type WebPushModule = typeof webpushNamespace;
 const webpush: WebPushModule =
   (webpushNamespace as unknown as { default?: WebPushModule }).default ?? webpushNamespace;
 
+const MOBILE_UA_REGEX =
+  /android|iphone|ipad|ipod|mobile|blackberry|iemobile|opera mini|webos|windows phone|silk|kindle|playbook|tablet/i;
+
+export function detectPushDeviceType(userAgent?: string | null): PushDeviceType {
+  if (!userAgent) return "desktop";
+  return MOBILE_UA_REGEX.test(userAgent) ? "mobile" : "desktop";
+}
+
+export function summarizePushSubscriptions(subs: PushSubscriptionRecord[]): {
+  total: number;
+  mobileCount: number;
+  desktopCount: number;
+} {
+  let mobileCount = 0;
+  let desktopCount = 0;
+  for (const s of subs) {
+    const type =
+      s.deviceType === "mobile" || s.deviceType === "desktop"
+        ? s.deviceType
+        : detectPushDeviceType(s.userAgent);
+    if (type === "mobile") {
+      mobileCount += 1;
+    } else {
+      desktopCount += 1;
+    }
+  }
+  return {
+    total: subs.length,
+    mobileCount,
+    desktopCount,
+  };
+}
+
 export interface ClubPushPayload {
   title: string;
   body: string;
+  eventType?: "start" | "end" | "test";
   tag?: string;
   url?: string;
   tableId?: string;
@@ -62,9 +96,16 @@ export async function saveClubPushSubscription(params: {
   accountId: string;
   endpoint: string;
   keys: { p256dh: string; auth: string };
+  deviceType?: PushDeviceType | null;
   userAgent?: string | null;
 }): Promise<PushSubscriptionRecord> {
   const nowIso = new Date().toISOString();
+  const cleanUa = params.userAgent ? params.userAgent.slice(0, 300) : null;
+  const resolvedDeviceType: PushDeviceType =
+    params.deviceType === "mobile" || params.deviceType === "desktop"
+      ? params.deviceType
+      : detectPushDeviceType(cleanUa);
+
   const record: PushSubscriptionRecord = {
     id: subscriptionDocId(params.endpoint),
     clubId: params.clubId,
@@ -74,7 +115,8 @@ export async function saveClubPushSubscription(params: {
       p256dh: params.keys.p256dh,
       auth: params.keys.auth,
     },
-    userAgent: params.userAgent ? params.userAgent.slice(0, 300) : null,
+    deviceType: resolvedDeviceType,
+    userAgent: cleanUa,
     createdAt: nowIso,
     updatedAt: nowIso,
   };
@@ -92,7 +134,11 @@ export async function sendClubPushNotification(
 ): Promise<{
   configured: boolean;
   total: number;
+  mobileTotal: number;
+  desktopTotal: number;
   sent: number;
+  mobileSent: number;
+  desktopSent: number;
   failed: number;
   removed: number;
   errors: string[];
@@ -106,36 +152,73 @@ export async function sendClubPushNotification(
       .join(", ");
     const msg = `Web Push VAPID keys missing (${missing})`;
     console.error(`[CuePay WebPush] ${msg}`);
-    return { configured: false, total: 0, sent: 0, failed: 0, removed: 0, errors: [msg] };
+    return {
+      configured: false,
+      total: 0,
+      mobileTotal: 0,
+      desktopTotal: 0,
+      sent: 0,
+      mobileSent: 0,
+      desktopSent: 0,
+      failed: 0,
+      removed: 0,
+      errors: [msg],
+    };
   }
 
   const store = getStore();
   const subs = await store.listClubPushSubscriptions(clubId);
+  const summary = summarizePushSubscriptions(subs);
+
   if (subs.length === 0) {
     console.warn(`[CuePay WebPush] No push subscriptions saved in Firestore for club ${clubId}`);
-    return { configured: true, total: 0, sent: 0, failed: 0, removed: 0, errors: [] };
+    return {
+      configured: true,
+      total: 0,
+      mobileTotal: 0,
+      desktopTotal: 0,
+      sent: 0,
+      mobileSent: 0,
+      desktopSent: 0,
+      failed: 0,
+      removed: 0,
+      errors: [],
+    };
   }
+
+  const prefix = payload.eventType || "alert";
+  const uniqueTag = payload.tag || `${prefix}-${payload.tableId || "table"}-${Date.now()}`;
 
   const jsonPayload = JSON.stringify({
     title: payload.title,
     body: payload.body,
-    tag: payload.tag || `cuepay-${payload.tableId || "alert"}-${Date.now()}`,
-    url: payload.url || "/",
+    eventType: prefix,
+    tag: uniqueTag,
+    icon: "/icons/icon-192.png",
+    badge: "/icons/icon-192.png",
+    url: payload.url || "/dashboard",
     tableId: payload.tableId || null,
     sessionId: payload.sessionId || null,
-    silent: payload.silent ?? false,
+    silent: false,
     requireInteraction: payload.requireInteraction ?? true,
     vibrate: payload.vibrate ?? [250, 100, 250, 100, 250],
     sentAt: new Date().toISOString(),
   });
 
   let sent = 0;
+  let mobileSent = 0;
+  let desktopSent = 0;
   let failed = 0;
   let removed = 0;
   const errors: string[] = [];
 
+  // Dispatch concurrently to EVERY active subscription (all mobile + all desktop devices)
   await Promise.all(
     subs.map(async (sub) => {
+      const subType: PushDeviceType =
+        sub.deviceType === "mobile" || sub.deviceType === "desktop"
+          ? sub.deviceType
+          : detectPushDeviceType(sub.userAgent);
       try {
         await webpush.sendNotification(
           {
@@ -144,15 +227,20 @@ export async function sendClubPushNotification(
           },
           jsonPayload,
           {
-            TTL: 60,
+            TTL: 120,
             urgency: "high",
             headers: {
               Urgency: "high",
-              TTL: "60",
+              TTL: "120",
             },
           }
         );
         sent += 1;
+        if (subType === "mobile") {
+          mobileSent += 1;
+        } else {
+          desktopSent += 1;
+        }
       } catch (err) {
         failed += 1;
         const statusCode =
@@ -160,7 +248,7 @@ export async function sendClubPushNotification(
             ? Number((err as { statusCode?: number }).statusCode)
             : 0;
         const errMsg = err instanceof Error ? err.message : String(err);
-        const detail = `Push endpoint failed (HTTP ${statusCode || "ERR"}): ${errMsg}`;
+        const detail = `[${subType}:${sub.id}] Push endpoint failed (HTTP ${statusCode || "ERR"}): ${errMsg}`;
         console.error(`[CuePay WebPush] ${detail}`);
         errors.push(detail);
         if (statusCode === 404 || statusCode === 410) {
@@ -171,10 +259,18 @@ export async function sendClubPushNotification(
     })
   );
 
+  console.info(
+    `[CuePay WebPush] Dispatched "${payload.title}" for club ${clubId}: total=${subs.length} (mobile=${summary.mobileCount}, desktop=${summary.desktopCount}) | sent=${sent} (mobile=${mobileSent}, desktop=${desktopSent}) | failed=${failed} | removed=${removed}`
+  );
+
   return {
     configured: true,
     total: subs.length,
+    mobileTotal: summary.mobileCount,
+    desktopTotal: summary.desktopCount,
     sent,
+    mobileSent,
+    desktopSent,
     failed,
     removed,
     errors,

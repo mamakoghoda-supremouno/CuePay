@@ -1,6 +1,19 @@
 "use client";
 
 import { playCuePayChime, unlockCuePayAudio } from "@/lib/sound";
+import type { PushDeviceType } from "@/lib/types";
+
+const CLIENT_MOBILE_UA_REGEX =
+  /android|iphone|ipad|ipod|mobile|blackberry|iemobile|opera mini|webos|windows phone|silk|kindle|playbook|tablet/i;
+
+export function detectClientDeviceType(): PushDeviceType {
+  if (typeof navigator === "undefined") return "desktop";
+  const uaData = (navigator as Navigator & { userAgentData?: { mobile?: boolean } }).userAgentData;
+  if (typeof uaData?.mobile === "boolean") {
+    return uaData.mobile ? "mobile" : "desktop";
+  }
+  return CLIENT_MOBILE_UA_REGEX.test(navigator.userAgent || "") ? "mobile" : "desktop";
+}
 
 function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
   const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
@@ -19,18 +32,25 @@ export interface PushStatusResult {
   permission: NotificationPermission | "unsupported";
   subscribed: boolean;
   configured: boolean;
+  deviceType: PushDeviceType;
   subscriptionCount: number;
+  mobileSubscriptionCount: number;
+  desktopSubscriptionCount: number;
   lastError?: string | null;
 }
 
 export async function getDevicePushStatus(): Promise<PushStatusResult> {
+  const deviceType = detectClientDeviceType();
   if (typeof window === "undefined" || !("Notification" in window)) {
     return {
       supported: false,
       permission: "unsupported",
       subscribed: false,
       configured: false,
+      deviceType,
       subscriptionCount: 0,
+      mobileSubscriptionCount: 0,
+      desktopSubscriptionCount: 0,
       lastError: "Browser Notification API unavailable",
     };
   }
@@ -39,6 +59,8 @@ export async function getDevicePushStatus(): Promise<PushStatusResult> {
   let subscribed = false;
   let configured = false;
   let subscriptionCount = 0;
+  let mobileSubscriptionCount = 0;
+  let desktopSubscriptionCount = 0;
   let lastError: string | null = null;
 
   try {
@@ -47,9 +69,13 @@ export async function getDevicePushStatus(): Promise<PushStatusResult> {
       const json = (await res.json()) as {
         configured?: boolean;
         subscriptionCount?: number;
+        mobileSubscriptionCount?: number;
+        desktopSubscriptionCount?: number;
       };
       configured = Boolean(json.configured);
       subscriptionCount = Number(json.subscriptionCount || 0);
+      mobileSubscriptionCount = Number(json.mobileSubscriptionCount || 0);
+      desktopSubscriptionCount = Number(json.desktopSubscriptionCount || 0);
     } else {
       lastError = `Status check failed (HTTP ${res.status})`;
     }
@@ -73,27 +99,41 @@ export async function getDevicePushStatus(): Promise<PushStatusResult> {
     permission,
     subscribed,
     configured,
+    deviceType,
     subscriptionCount,
+    mobileSubscriptionCount,
+    desktopSubscriptionCount,
     lastError,
   };
 }
 
-export async function enableDevicePushNotifications(): Promise<{
+export async function enableDevicePushNotifications(options?: {
+  forceResubscribe?: boolean;
+}): Promise<{
   ok: boolean;
   permission: NotificationPermission | "unsupported";
   subscribed: boolean;
   configured: boolean;
+  deviceType: PushDeviceType;
   subscriptionCount: number;
+  mobileSubscriptionCount: number;
+  desktopSubscriptionCount: number;
   message: string;
   errorDetail?: string;
 }> {
+  const deviceType = detectClientDeviceType();
+  const forceResubscribe = Boolean(options?.forceResubscribe);
+
   if (typeof window === "undefined" || !("Notification" in window)) {
     return {
       ok: false,
       permission: "unsupported",
       subscribed: false,
       configured: false,
+      deviceType,
       subscriptionCount: 0,
+      mobileSubscriptionCount: 0,
+      desktopSubscriptionCount: 0,
       message: "Notifications are not supported in this browser.",
     };
   }
@@ -111,7 +151,10 @@ export async function enableDevicePushNotifications(): Promise<{
       permission,
       subscribed: false,
       configured: false,
+      deviceType,
       subscriptionCount: 0,
+      mobileSubscriptionCount: 0,
+      desktopSubscriptionCount: 0,
       message:
         permission === "denied"
           ? "Notifications are blocked in your browser settings. Please allow notifications for this site."
@@ -127,7 +170,10 @@ export async function enableDevicePushNotifications(): Promise<{
       permission,
       subscribed: false,
       configured: false,
+      deviceType,
       subscriptionCount: 0,
+      mobileSubscriptionCount: 0,
+      desktopSubscriptionCount: 0,
       message: "Browser notifications & chime enabled (PushManager unavailable in this browser).",
     };
   }
@@ -138,6 +184,8 @@ export async function enableDevicePushNotifications(): Promise<{
       configured?: boolean;
       publicKey?: string | null;
       subscriptionCount?: number;
+      mobileSubscriptionCount?: number;
+      desktopSubscriptionCount?: number;
       error?: string;
     };
     const publicKey = (meta.publicKey || process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY || "").trim();
@@ -151,7 +199,10 @@ export async function enableDevicePushNotifications(): Promise<{
         permission,
         subscribed: false,
         configured: false,
+        deviceType,
         subscriptionCount: Number(meta.subscriptionCount || 0),
+        mobileSubscriptionCount: Number(meta.mobileSubscriptionCount || 0),
+        desktopSubscriptionCount: Number(meta.desktopSubscriptionCount || 0),
         message: "Browser alerts enabled, but server VAPID keys are missing for background push.",
         errorDetail: errMsg,
       };
@@ -160,6 +211,8 @@ export async function enableDevicePushNotifications(): Promise<{
     let reg = await navigator.serviceWorker.getRegistration("/");
     if (!reg) {
       reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+    } else {
+      await reg.update().catch(() => undefined);
     }
     const activeReg = await navigator.serviceWorker.ready;
     const expectedKey = urlBase64ToUint8Array(publicKey);
@@ -171,8 +224,17 @@ export async function enableDevicePushNotifications(): Promise<{
         existingKey &&
         existingKey.byteLength === expectedKey.byteLength &&
         new Uint8Array(existingKey).every((b, i) => b === expectedKey[i]);
-      if (!keysMatch) {
+
+      if (forceResubscribe || !keysMatch) {
+        const staleEndpoint = sub.endpoint;
         await sub.unsubscribe().catch(() => undefined);
+        if (staleEndpoint) {
+          await fetch("/api/push/subscribe", {
+            method: "DELETE",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ endpoint: staleEndpoint }),
+          }).catch(() => undefined);
+        }
         sub = null;
       }
     }
@@ -189,6 +251,7 @@ export async function enableDevicePushNotifications(): Promise<{
       throw new Error("Browser returned an incomplete PushSubscription without p256dh/auth keys.");
     }
 
+    // Always upsert/refresh this device's subscription in Firestore with deviceType & fresh updatedAt
     const saveRes = await fetch("/api/push/subscribe", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -198,23 +261,33 @@ export async function enableDevicePushNotifications(): Promise<{
           p256dh: subJson.keys.p256dh,
           auth: subJson.keys.auth,
         },
+        deviceType,
       }),
     });
     const saveJson = (await saveRes.json().catch(() => ({}))) as {
+      deviceType?: PushDeviceType;
       subscriptionCount?: number;
+      mobileSubscriptionCount?: number;
+      desktopSubscriptionCount?: number;
       error?: string;
     };
     if (!saveRes.ok) {
       throw new Error(saveJson.error || `Failed to save push subscription (HTTP ${saveRes.status})`);
     }
 
+    const savedType = saveJson.deviceType || deviceType;
     return {
       ok: true,
       permission,
       subscribed: true,
       configured,
+      deviceType: savedType,
       subscriptionCount: Number(saveJson.subscriptionCount || 1),
-      message: "Push notifications enabled & saved for this device!",
+      mobileSubscriptionCount: Number(saveJson.mobileSubscriptionCount || (savedType === "mobile" ? 1 : 0)),
+      desktopSubscriptionCount: Number(saveJson.desktopSubscriptionCount || (savedType === "desktop" ? 1 : 0)),
+      message: forceResubscribe
+        ? `Refreshed & re-subscribed this ${savedType} device for instant push alerts!`
+        : `Push notifications enabled & saved for this ${savedType} device!`,
     };
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
@@ -224,7 +297,10 @@ export async function enableDevicePushNotifications(): Promise<{
       permission,
       subscribed: false,
       configured: Boolean(process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY),
+      deviceType,
       subscriptionCount: 0,
+      mobileSubscriptionCount: 0,
+      desktopSubscriptionCount: 0,
       message: `Permission granted & chime active, but background Web Push subscription failed: ${detail}`,
       errorDetail: detail,
     };
@@ -253,7 +329,7 @@ export async function showLocalOsNotification(params: {
     silent: false,
     vibrate: params.vibrate ?? [250, 100, 250, 100, 250],
     data: {
-      url: params.url || "/",
+      url: params.url || "/dashboard",
       tableId: params.tableId || null,
     },
   };

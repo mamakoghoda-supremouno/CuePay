@@ -1,6 +1,7 @@
-const CACHE_NAME = "cuepay-shell-v5";
+const CACHE_NAME = "cuepay-shell-v6";
 const APP_SHELL_URLS = [
   "/",
+  "/dashboard",
   "/manifest.json",
   "/icons/icon-192.png",
   "/icons/icon-512.png",
@@ -84,8 +85,11 @@ self.addEventListener("push", (event) => {
   let payload = {
     title: "CuePay — End Game Request",
     body: "A table requested to end game.",
+    eventType: "end",
     tag: "",
-    url: "/",
+    icon: "/icons/icon-192.png",
+    badge: "/icons/icon-192.png",
+    url: "/dashboard",
     tableId: null,
     sessionId: null,
     silent: false,
@@ -103,21 +107,26 @@ self.addEventListener("push", (event) => {
     }
   }
 
-  const uniqueTag = payload.tag || `cuepay-${payload.tableId || "alert"}-${Date.now()}`;
+  const eventPrefix =
+    payload.eventType === "start" ? "start" : payload.eventType === "end" ? "end" : "cuepay";
+  const uniqueTag =
+    payload.tag && /\d{10,}$/.test(String(payload.tag))
+      ? String(payload.tag)
+      : `${eventPrefix}-${payload.tableId || "table"}-${Date.now()}`;
 
   event.waitUntil(
     Promise.all([
       self.registration.showNotification(payload.title, {
         body: payload.body,
-        icon: "/icons/icon-192.png",
-        badge: "/icons/icon-192.png",
+        icon: payload.icon || "/icons/icon-192.png",
+        badge: payload.badge || "/icons/icon-192.png",
         tag: uniqueTag,
         renotify: true,
         requireInteraction: true,
         silent: false,
         vibrate: Array.isArray(payload.vibrate) ? payload.vibrate : [250, 100, 250, 100, 250],
         data: {
-          url: payload.url || "/",
+          url: payload.url || "/dashboard",
           tableId: payload.tableId || null,
           sessionId: payload.sessionId || null,
         },
@@ -137,11 +146,11 @@ self.addEventListener("push", (event) => {
   );
 });
 
-// Clicking an OS notification focuses or opens the exact table checkout screen in CuePay
+// Clicking an OS notification focuses an existing CuePay window or opens /dashboard directly
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const data = event.notification.data || {};
-  const targetUrl = data.url || "/";
+  const targetUrl = data.url || "/dashboard";
   const tableId = data.tableId || null;
 
   event.waitUntil(

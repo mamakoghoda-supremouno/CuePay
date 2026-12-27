@@ -162,6 +162,8 @@ export interface SettledBillRecord {
   paidAt: string;
 }
 
+export type PushDeviceType = "mobile" | "desktop";
+
 export interface PushSubscriptionRecord {
   id: string;
   clubId: string;
@@ -171,6 +173,7 @@ export interface PushSubscriptionRecord {
     p256dh: string;
     auth: string;
   };
+  deviceType: PushDeviceType;
   userAgent: string | null;
   createdAt: string;
   updatedAt: string;

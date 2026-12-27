@@ -183,6 +183,7 @@ export const pushSubscriptionSchema = z.object({
     p256dh: z.string().min(10).max(512),
     auth: z.string().min(6).max(256),
   }),
+  deviceType: z.enum(["mobile", "desktop"]).optional(),
 });
 
 export const deletePushSubscriptionSchema = z.object({

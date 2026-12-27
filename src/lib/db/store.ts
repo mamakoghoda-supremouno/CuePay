@@ -677,14 +677,15 @@ const sqliteStore: DataStore = {
   async savePushSubscription(sub) {
     const db = getDb();
     db.prepare(`
-      INSERT INTO push_subscriptions (id, club_id, account_id, endpoint, p256dh, auth, user_agent, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO push_subscriptions (id, club_id, account_id, endpoint, p256dh, auth, device_type, user_agent, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         club_id = excluded.club_id,
         account_id = excluded.account_id,
         endpoint = excluded.endpoint,
         p256dh = excluded.p256dh,
         auth = excluded.auth,
+        device_type = excluded.device_type,
         user_agent = excluded.user_agent,
         updated_at = excluded.updated_at
     `).run(
@@ -694,6 +695,7 @@ const sqliteStore: DataStore = {
       sub.endpoint,
       sub.keys.p256dh,
       sub.keys.auth,
+      sub.deviceType === "mobile" ? "mobile" : "desktop",
       sub.userAgent ?? null,
       sub.createdAt,
       sub.updatedAt
@@ -705,19 +707,30 @@ const sqliteStore: DataStore = {
     const rows = db
       .prepare("SELECT * FROM push_subscriptions WHERE club_id = ? ORDER BY updated_at DESC")
       .all(clubId) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      id: String(r.id),
-      clubId: String(r.club_id),
-      accountId: String(r.account_id),
-      endpoint: String(r.endpoint),
-      keys: {
-        p256dh: String(r.p256dh),
-        auth: String(r.auth),
-      },
-      userAgent: r.user_agent ? String(r.user_agent) : null,
-      createdAt: String(r.created_at),
-      updatedAt: String(r.updated_at),
-    }));
+    return rows.map((r) => {
+      const ua = r.user_agent ? String(r.user_agent) : null;
+      const rawType = r.device_type ? String(r.device_type) : "";
+      const deviceType: "mobile" | "desktop" =
+        rawType === "mobile" || rawType === "desktop"
+          ? rawType
+          : ua && /android|iphone|ipad|ipod|mobile|blackberry|iemobile|opera mini|webos|windows phone|tablet/i.test(ua)
+          ? "mobile"
+          : "desktop";
+      return {
+        id: String(r.id),
+        clubId: String(r.club_id),
+        accountId: String(r.account_id),
+        endpoint: String(r.endpoint),
+        keys: {
+          p256dh: String(r.p256dh),
+          auth: String(r.auth),
+        },
+        deviceType,
+        userAgent: ua,
+        createdAt: String(r.created_at),
+        updatedAt: String(r.updated_at),
+      };
+    });
   },
 
   async deletePushSubscription(clubId, subId) {

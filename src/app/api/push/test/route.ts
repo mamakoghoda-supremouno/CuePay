@@ -14,8 +14,9 @@ export async function POST() {
     const result = await sendClubPushNotification(clubId, {
       title: "CuePay — Test Notification",
       body: `${clubLabel}: High-priority push alerts & sound are active on this device.`,
+      eventType: "test",
       tag: `cuepay-test-${Date.now()}`,
-      url: "/",
+      url: "/dashboard",
       silent: false,
       requireInteraction: true,
       vibrate: [250, 100, 250, 100, 250],

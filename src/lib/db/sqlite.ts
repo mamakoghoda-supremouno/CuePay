@@ -251,6 +251,7 @@ function initializeSchema(db: NodeDatabaseSync) {
       endpoint TEXT NOT NULL,
       p256dh TEXT NOT NULL,
       auth TEXT NOT NULL,
+      device_type TEXT NOT NULL DEFAULT 'desktop',
       user_agent TEXT,
       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
       updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
@@ -278,6 +279,7 @@ function initializeSchema(db: NodeDatabaseSync) {
   ensureColumn(db, "house_sessions", "play_fee_paisa", "INTEGER");
   ensureColumn(db, "house_sessions", "started_at_ms", "INTEGER");
   ensureColumn(db, "house_sessions", "end_requested_at", "TEXT");
+  ensureColumn(db, "push_subscriptions", "device_type", "TEXT NOT NULL DEFAULT 'desktop'");
 }
 
 function seedPlatformOwnerOnly(db: NodeDatabaseSync) {
