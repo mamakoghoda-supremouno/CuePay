@@ -1,10 +1,11 @@
-const CACHE_NAME = "cuepay-shell-v2";
+const CACHE_NAME = "cuepay-shell-v3";
 const APP_SHELL_URLS = [
   "/",
   "/manifest.json",
   "/icons/icon-192.png",
   "/icons/icon-512.png",
   "/icons/apple-touch-icon.png",
+  "/sounds/chime.wav",
 ];
 
 self.addEventListener("install", (event) => {
@@ -39,11 +40,11 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Static Next.js assets, icons, and manifest: network-first with offline cache fallback
-  // (ensures fresh bundles immediately on dev & production updates while staying 100% offline-ready)
+  // Static Next.js assets, icons, audio, and manifest: network-first with offline cache fallback
   if (
     url.pathname.startsWith("/_next/static/") ||
     url.pathname.startsWith("/icons/") ||
+    url.pathname.startsWith("/sounds/") ||
     url.pathname === "/manifest.json"
   ) {
     event.respondWith(
@@ -76,4 +77,87 @@ self.addEventListener("fetch", (event) => {
         )
     );
   }
+});
+
+// Real OS-Level Push Notifications (fires even when app is in background or screen is off)
+self.addEventListener("push", (event) => {
+  let payload = {
+    title: "CuePay — Game Ended",
+    body: "A table requested checkout.",
+    tag: "cuepay-alert",
+    url: "/",
+    tableId: null,
+    sessionId: null,
+    silent: false,
+  };
+
+  if (event.data) {
+    try {
+      const parsed = event.data.json();
+      payload = { ...payload, ...parsed };
+    } catch {
+      const text = event.data.text();
+      if (text) payload.body = text;
+    }
+  }
+
+  event.waitUntil(
+    Promise.all([
+      self.registration.showNotification(payload.title, {
+        body: payload.body,
+        icon: "/icons/icon-192.png",
+        badge: "/icons/icon-192.png",
+        tag: payload.tag || payload.tableId || "cuepay-alert",
+        renotify: true,
+        requireInteraction: true,
+        silent: Boolean(payload.silent),
+        vibrate: [200, 100, 200],
+        data: {
+          url: payload.url || "/",
+          tableId: payload.tableId || null,
+          sessionId: payload.sessionId || null,
+        },
+      }),
+      self.clients
+        .matchAll({ type: "window", includeUncontrolled: true })
+        .then((clientList) => {
+          for (const client of clientList) {
+            client.postMessage({
+              type: "CUEPAY_PUSH_RECEIVED",
+              payload,
+            });
+          }
+        })
+        .catch(() => undefined),
+    ])
+  );
+});
+
+// Clicking an OS notification focuses or opens the exact table checkout screen in CuePay
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const data = event.notification.data || {};
+  const targetUrl = data.url || "/";
+  const tableId = data.tableId || null;
+
+  event.waitUntil(
+    self.clients
+      .matchAll({ type: "window", includeUncontrolled: true })
+      .then((clientList) => {
+        for (const client of clientList) {
+          if (client.url.startsWith(self.location.origin) && "focus" in client) {
+            client.postMessage({
+              type: "CUEPAY_FOCUS_TABLE",
+              tableId,
+              url: targetUrl,
+            });
+            return client.focus();
+          }
+        }
+        if (self.clients.openWindow) {
+          return self.clients.openWindow(targetUrl);
+        }
+        return undefined;
+      })
+  );
 });

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { resetDbForTests } from "@/lib/db";
+import { getStore, resetDbForTests } from "@/lib/db";
 import { registerClubByEmail } from "@/lib/auth";
 import {
   endTableSession,
@@ -14,6 +14,11 @@ import {
   updateVaultSettings,
 } from "@/lib/house-engine";
 import { rupeesToPaisa } from "@/lib/money";
+import {
+  removeClubPushSubscription,
+  saveClubPushSubscription,
+  sendClubPushNotification,
+} from "@/lib/push";
 
 describe("CuePay Snooker/Pool Modes, Frame Billing & Menu Billing", () => {
   beforeEach(() => {
@@ -225,5 +230,85 @@ describe("CuePay Snooker/Pool Modes, Frame Billing & Menu Billing", () => {
       serverNow: new Date(t10.getTime() + 120_000),
     });
     expect(nextStarted.session.sessionNumber).toBe(2);
+  });
+
+  it("drives timer vs. frame billing by whichever rate box is filled (including Pool billed per minute and Snooker billed per frame)", async () => {
+    const { clubId, t0 } = await createApprovedClub();
+
+    await updateVaultSettings(clubId, {
+      clubName: "Flex Cue Club",
+      activeTableCount: 2,
+    });
+
+    // Pool table with ONLY Rate / min = 10 filled -> live timer billing!
+    await updateTableConfig(clubId, {
+      tableId: "table-1",
+      name: "Pool Timed 1",
+      mode: "pool",
+      customRatePerMinutePaisa: rupeesToPaisa(10),
+      customRatePerFramePaisa: null,
+    });
+
+    // Snooker table with ONLY Rate / frame = 120 filled -> frame billing!
+    await updateTableConfig(clubId, {
+      tableId: "table-2",
+      name: "Snooker Frame 2",
+      mode: "snooker",
+      customRatePerMinutePaisa: null,
+      customRatePerFramePaisa: rupeesToPaisa(120),
+    });
+
+    const snap = await getDashboardSnapshot(clubId);
+    expect(snap.tables[0].mode).toBe("pool");
+    expect(snap.tables[0].billingType).toBe("minute");
+    expect(snap.tables[1].mode).toBe("snooker");
+    expect(snap.tables[1].billingType).toBe("frame");
+
+    // Start both and verify billing math
+    const s1 = await startTableSession({ clubId, tableId: "table-1", serverNow: t0 });
+    expect(s1.session.mode).toBe("pool");
+    expect(s1.session.billingType).toBe("minute");
+
+    const s2 = await startTableSession({ clubId, tableId: "table-2", serverNow: t0 });
+    expect(s2.session.mode).toBe("snooker");
+    expect(s2.session.billingType).toBe("frame");
+
+    await updateSessionFrames(clubId, s2.session.id, 3);
+
+    const t5 = new Date(t0.getTime() + 5 * 60_000);
+    const ended1 = await endTableSession({ sessionId: s1.session.id, staffClubId: clubId, serverNow: t5 });
+    expect(ended1.session.finalAmountPaisa).toBe(rupeesToPaisa(50)); // 5 min * NPR 10/min
+
+    const ended2 = await endTableSession({ sessionId: s2.session.id, staffClubId: clubId, serverNow: t5 });
+    expect(ended2.session.finalAmountPaisa).toBe(rupeesToPaisa(360)); // 3 frames * NPR 120/frame
+  });
+
+  it("saves, lists, and deletes club push subscriptions cleanly", async () => {
+    const { clubId } = await createApprovedClub();
+    const endpoint = "https://fcm.googleapis.com/fcm/send/test-device-token-123";
+
+    await saveClubPushSubscription({
+      clubId,
+      accountId: "mgr_1",
+      endpoint,
+      keys: { p256dh: "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U", auth: "tBHItJI5svbpez7KI4CCXg" },
+      userAgent: "TestBrowser/1.0",
+    });
+
+    const listed = await getStore().listClubPushSubscriptions(clubId);
+    expect(listed).toHaveLength(1);
+    expect(listed[0].endpoint).toBe(endpoint);
+
+    await removeClubPushSubscription(clubId, endpoint);
+    const afterDelete = await getStore().listClubPushSubscriptions(clubId);
+    expect(afterDelete).toHaveLength(0);
+
+    // Exercise web-push VAPID initialization safely when no subscriptions remain
+    const dispatchRes = await sendClubPushNotification(clubId, {
+      title: "CuePay — Game Ended",
+      body: "Table 2 (Pool) requested checkout • Bill: Rs. 100",
+    });
+    expect(dispatchRes.total).toBe(0);
+    expect(dispatchRes.sent).toBe(0);
   });
 });

@@ -31,6 +31,7 @@ export async function POST(req: Request) {
           tableId: started.session.tableId,
           status: started.session.status,
           mode: started.session.mode,
+          billingType: started.session.billingType,
           sessionNumber: started.session.sessionNumber,
           playerCount: started.session.playerCount,
           ratePerMinutePaisa: started.session.ratePerMinutePaisa,

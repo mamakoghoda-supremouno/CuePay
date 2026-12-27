@@ -2,7 +2,7 @@ import path from "node:path";
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  serverExternalPackages: ["node:sqlite"],
+  serverExternalPackages: ["node:sqlite", "web-push"],
   images: {
     unoptimized: true,
   },

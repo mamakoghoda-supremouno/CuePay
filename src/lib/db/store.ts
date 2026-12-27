@@ -19,6 +19,7 @@ import type {
   HouseConfig,
   MenuBillItem,
   OtpPurpose,
+  PushSubscriptionRecord,
   SessionLiveStatus,
   SettlementMethod,
   SnookerTable,
@@ -162,6 +163,10 @@ export interface DataStore {
   listClubSessions(clubId: string): Promise<TableSession[]>;
   createSession(session: TableSession): Promise<TableSession>;
   updateSession(sessionId: string, patch: SessionPatch, knownSession?: TableSession): Promise<TableSession>;
+
+  savePushSubscription(sub: PushSubscriptionRecord): Promise<void>;
+  listClubPushSubscriptions(clubId: string): Promise<PushSubscriptionRecord[]>;
+  deletePushSubscription(clubId: string, subId: string): Promise<void>;
 }
 
 function mapStoredAccountRow(row: Record<string, unknown>, nowMs = Date.now()): StoredAccount {
@@ -586,10 +591,10 @@ const sqliteStore: DataStore = {
     return withTransaction((db) => {
       db.prepare(`
         INSERT INTO house_sessions (
-          id, club_id, table_id, session_token_hash, status, mode, session_number, player_count,
+          id, club_id, table_id, session_token_hash, status, mode, billing_type, session_number, player_count,
           rate_per_minute_paisa, rate_per_frame_paisa, frames_played, menu_items_json, menu_subtotal_paisa,
           play_fee_paisa, started_at, started_at_ms, end_requested_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         session.id,
         session.clubId,
@@ -597,6 +602,7 @@ const sqliteStore: DataStore = {
         session.sessionTokenHash,
         session.status,
         session.mode,
+        session.billingType,
         session.sessionNumber,
         session.playerCount,
         session.ratePerMinutePaisa,
@@ -666,6 +672,57 @@ const sqliteStore: DataStore = {
         db.prepare("SELECT * FROM house_sessions WHERE id = ?").get(sessionId) as Record<string, unknown>
       );
     });
+  },
+
+  async savePushSubscription(sub) {
+    const db = getDb();
+    db.prepare(`
+      INSERT INTO push_subscriptions (id, club_id, account_id, endpoint, p256dh, auth, user_agent, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        club_id = excluded.club_id,
+        account_id = excluded.account_id,
+        endpoint = excluded.endpoint,
+        p256dh = excluded.p256dh,
+        auth = excluded.auth,
+        user_agent = excluded.user_agent,
+        updated_at = excluded.updated_at
+    `).run(
+      sub.id,
+      sub.clubId,
+      sub.accountId,
+      sub.endpoint,
+      sub.keys.p256dh,
+      sub.keys.auth,
+      sub.userAgent ?? null,
+      sub.createdAt,
+      sub.updatedAt
+    );
+  },
+
+  async listClubPushSubscriptions(clubId) {
+    const db = getDb();
+    const rows = db
+      .prepare("SELECT * FROM push_subscriptions WHERE club_id = ? ORDER BY updated_at DESC")
+      .all(clubId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      clubId: String(r.club_id),
+      accountId: String(r.account_id),
+      endpoint: String(r.endpoint),
+      keys: {
+        p256dh: String(r.p256dh),
+        auth: String(r.auth),
+      },
+      userAgent: r.user_agent ? String(r.user_agent) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  },
+
+  async deletePushSubscription(clubId, subId) {
+    const db = getDb();
+    db.prepare("DELETE FROM push_subscriptions WHERE club_id = ? AND id = ?").run(clubId, subId);
   },
 };
 

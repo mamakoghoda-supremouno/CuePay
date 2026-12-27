@@ -4,12 +4,13 @@ import React from "react";
 import { Minus, Plus, UtensilsCrossed } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { formatDurationReadable, formatNepalDateTime, formatNpr, paisaToRupees } from "@/lib/money";
-import type { MenuBillItem, TableMode } from "@/lib/types";
+import type { MenuBillItem, TableBillingType, TableMode } from "@/lib/types";
 
 export interface CheckoutReceiptProps {
   clubName: string;
   tableName: string;
   mode: TableMode;
+  billingType?: TableBillingType;
   sessionNumber: number;
   dateTimeIso: string;
   durationSeconds: number;
@@ -20,7 +21,7 @@ export interface CheckoutReceiptProps {
   menuSubtotalPaisa: number;
   playCostPaisa: number;
   grandTotalPaisa: number;
-  /** Optional interactive controls for Pool frame adjustments right on the checkout screen */
+  /** Optional interactive controls for frame adjustments right on the checkout screen */
   onAdjustFrames?: (delta: number) => void;
   /** Optional button to open Menu modal from checkout */
   onEditMenu?: () => void;
@@ -36,13 +37,14 @@ function formatRateCompact(paisa: number): string {
  * 1. Club / House Name
  * 2. Table Name & Session # + Date & Time
  * 3. All Menu items (Item | Qty | Rate | Amount)
- * 4. Final Row — Table Play Fee (Snooker time or Pool frames)
+ * 4. Final Row — Table Play Fee (Timer per-minute or Frame-based)
  * 5. Grand Total (NPR) = Menu Subtotal + Table Play Fee
  */
 export const CheckoutReceipt = React.memo(function CheckoutReceipt({
   clubName,
   tableName,
   mode,
+  billingType,
   sessionNumber,
   dateTimeIso,
   durationSeconds,
@@ -56,9 +58,10 @@ export const CheckoutReceipt = React.memo(function CheckoutReceipt({
   onAdjustFrames,
   onEditMenu,
 }: CheckoutReceiptProps) {
-  const isPool = mode === "pool";
-  const playFeeLabel = isPool
-    ? `Pool Frames (${framesPlayed} ${framesPlayed === 1 ? "frame" : "frames"} @ NPR ${formatRateCompact(ratePerFramePaisa)}/frame)`
+  const isFrameBilling = billingType ? billingType === "frame" : mode === "pool";
+  const typeLabel = mode === "pool" ? "Pool" : "Snooker";
+  const playFeeLabel = isFrameBilling
+    ? `${typeLabel} Frames (${framesPlayed} ${framesPlayed === 1 ? "frame" : "frames"} @ NPR ${formatRateCompact(ratePerFramePaisa)}/frame)`
     : `Play Time (${formatDurationReadable(durationSeconds)} @ NPR ${formatRateCompact(ratePerMinutePaisa)}/min)`;
 
   return (
@@ -69,15 +72,15 @@ export const CheckoutReceipt = React.memo(function CheckoutReceipt({
           {clubName || "CuePay Club"}
         </div>
         <div className="text-xs font-semibold text-emerald-300">
-          {tableName} • Session #{Math.max(1, sessionNumber || 1)}
+          {tableName} ({typeLabel}) • Session #{Math.max(1, sessionNumber || 1)}
         </div>
         <div className="text-[11px] text-slate-400">{formatNepalDateTime(dateTimeIso)}</div>
       </div>
 
-      {/* Optional Pool Frame Adjuster & Menu Quick Edit on Checkout */}
-      {(isPool && onAdjustFrames) || onEditMenu ? (
+      {/* Optional Frame Adjuster & Menu Quick Edit on Checkout */}
+      {(isFrameBilling && onAdjustFrames) || onEditMenu ? (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/40 px-4 py-2.5">
-          {isPool && onAdjustFrames ? (
+          {isFrameBilling && onAdjustFrames ? (
             <div className="flex items-center gap-2">
               <span className="text-xs font-medium text-slate-300">Frames:</span>
               <Button

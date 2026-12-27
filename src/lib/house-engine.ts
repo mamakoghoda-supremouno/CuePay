@@ -6,10 +6,12 @@ import {
   hourlyToPerMinutePaisa,
   normalizeMenuItems,
   perMinuteToHourlyPaisa,
+  resolveTableBillingType,
 } from "@/lib/billing";
 import { randomToken, sha256 } from "@/lib/crypto";
 import { emitHouseEvent } from "@/lib/realtime";
-import { formatNepalDate, rupeesToPaisa } from "@/lib/money";
+import { formatNepalDate, formatNpr, rupeesToPaisa } from "@/lib/money";
+import { sendClubPushNotification } from "@/lib/push";
 import { getServerAppBaseUrl } from "@/lib/server-url";
 import { slugify } from "@/lib/utils";
 import type {
@@ -45,12 +47,12 @@ export function buildTableQrPath(clubSlug: string, tableCode: string): string {
 function computeSessionCharges(sess: TableSession, elapsedSeconds: number) {
   const menuItems = sess.menuItems || [];
   const menuSubtotalPaisa = calculateMenuSubtotalPaisa(menuItems);
-  const isPool = sess.mode === "pool";
-  const computedPlayFeePaisa = isPool
+  const isFrameBilling = sess.billingType === "frame";
+  const computedPlayFeePaisa = isFrameBilling
     ? calculatePoolFrameBill(sess.ratePerFramePaisa, sess.framesPlayed).totalPaisa
     : calculatePayAsYouGoBill({ ratePerMinutePaisa: sess.ratePerMinutePaisa }, elapsedSeconds).totalPaisa;
 
-  const breakdownText = isPool
+  const breakdownText = isFrameBilling
     ? calculatePoolFrameBill(sess.ratePerFramePaisa, sess.framesPlayed).breakdownText
     : calculatePayAsYouGoBill({ ratePerMinutePaisa: sess.ratePerMinutePaisa }, elapsedSeconds).breakdownText;
 
@@ -97,6 +99,7 @@ export async function getDashboardSnapshot(clubId: string, serverNow = new Date(
   for (const t of clubTables) tablesById.set(t.id, t);
 
   const tables: LiveTableCardData[] = clubTables.map((t) => {
+    const billingType = resolveTableBillingType(t);
     const effectiveRpm = t.customRatePerMinutePaisa ?? config.ratePerMinutePaisa;
     const effectiveRpf = t.customRatePerFramePaisa ?? config.ratePerFramePaisa;
     const sess = openByTable.get(t.id) || null;
@@ -115,6 +118,7 @@ export async function getDashboardSnapshot(clubId: string, serverNow = new Date(
         id: sess.id,
         status: sess.status,
         mode: sess.mode,
+        billingType: sess.billingType,
         sessionNumber: sess.sessionNumber,
         playerCount: sess.playerCount,
         ratePerMinutePaisa: sess.ratePerMinutePaisa,
@@ -135,6 +139,7 @@ export async function getDashboardSnapshot(clubId: string, serverNow = new Date(
 
     return {
       ...t,
+      billingType,
       effectiveRatePerMinutePaisa: effectiveRpm,
       effectiveHourlyRatePaisa: perMinuteToHourlyPaisa(effectiveRpm),
       effectiveRatePerFramePaisa: effectiveRpf,
@@ -187,6 +192,7 @@ export async function getDashboardSnapshot(clubId: string, serverNow = new Date(
       tableNumber: tbl?.tableNumber ?? 0,
       tableName: tbl?.name ?? "Table",
       mode: s.mode,
+      billingType: s.billingType,
       sessionNumber: s.sessionNumber,
       playerCount: s.playerCount,
       framesPlayed: s.framesPlayed,
@@ -283,6 +289,7 @@ export async function startTableSession(params: {
     throw new HouseEngineError(`${table.name} was just started by someone else`, 409, "CONCURRENT_START");
   }
 
+  const billingType = resolveTableBillingType(table);
   const effectiveRpm = table.customRatePerMinutePaisa ?? config.ratePerMinutePaisa;
   const effectiveRpf = table.customRatePerFramePaisa ?? config.ratePerFramePaisa;
   const sessionNumber = tableSessions.length + 1;
@@ -301,6 +308,7 @@ export async function startTableSession(params: {
       sessionTokenHash: tokenHash,
       status: "active",
       mode: table.mode,
+      billingType,
       sessionNumber,
       playerCount: safePlayers,
       ratePerMinutePaisa: effectiveRpm,
@@ -381,14 +389,34 @@ export async function requestEndTableSession(params: {
     ),
   ]);
 
+  const elapsedSeconds = Math.max(0, Math.floor((now.getTime() - updatedSession.startedAtMs) / 1000));
+  const charges = computeSessionCharges(updatedSession, elapsedSeconds);
+  const modeLabel = updatedSession.mode === "pool" ? "Pool" : "Snooker";
+  const billLabel = formatNpr(charges.totalPaisa);
+
   emitHouseEvent("end_game_requested", {
     clubId: table.clubId,
     tableId: table.id,
     tableNumber: table.tableNumber,
     tableName: table.name,
     sessionId: updatedSession.id,
-    message: `${table.name} — Player requested End Game! Waiting for confirmation.`,
+    message: `${table.name} (${modeLabel}) requested checkout • Bill: ${billLabel}`,
   });
+
+  // Send real OS-level Web Push notifications to all installed manager devices for this club
+  try {
+    await sendClubPushNotification(table.clubId, {
+      title: "CuePay — Game Ended",
+      body: `${table.name} (${modeLabel}) requested checkout • Bill: ${billLabel}`,
+      tag: table.id,
+      tableId: table.id,
+      sessionId: updatedSession.id,
+      url: `/?checkoutTable=${encodeURIComponent(table.id)}`,
+      silent: false,
+    });
+  } catch (err) {
+    console.error("[CuePay Push Dispatch Error]", err);
+  }
 
   return { session: updatedSession, table };
 }
@@ -477,7 +505,7 @@ export async function endTableSession(params: {
   const durationSeconds = Math.max(0, Math.floor((now.getTime() - session.startedAtMs) / 1000));
   const menuSubtotalPaisa = calculateMenuSubtotalPaisa(session.menuItems);
   const playFeePaisa =
-    session.mode === "pool"
+    session.billingType === "frame"
       ? calculatePoolFrameBill(session.ratePerFramePaisa, session.framesPlayed).totalPaisa
       : calculatePayAsYouGoBill({ ratePerMinutePaisa: session.ratePerMinutePaisa }, durationSeconds).totalPaisa;
   const finalAmountPaisa = playFeePaisa + menuSubtotalPaisa;
@@ -559,14 +587,14 @@ export async function settleTablePayment(params: {
     endedAt = now.toISOString();
     durationSeconds = Math.max(0, Math.floor((now.getTime() - session.startedAtMs) / 1000));
     playFeePaisa =
-      session.mode === "pool"
+      session.billingType === "frame"
         ? calculatePoolFrameBill(session.ratePerFramePaisa, session.framesPlayed).totalPaisa
         : calculatePayAsYouGoBill({ ratePerMinutePaisa: session.ratePerMinutePaisa }, durationSeconds).totalPaisa;
     finalAmountPaisa = playFeePaisa + menuSubtotalPaisa;
   } else {
     if (playFeePaisa === null) {
       playFeePaisa =
-        session.mode === "pool"
+        session.billingType === "frame"
           ? calculatePoolFrameBill(session.ratePerFramePaisa, session.framesPlayed).totalPaisa
           : calculatePayAsYouGoBill({ ratePerMinutePaisa: session.ratePerMinutePaisa }, durationSeconds ?? 0).totalPaisa;
     }
@@ -652,7 +680,7 @@ export async function updateSessionFrames(
   const patch: { framesPlayed: number; playFeePaisa?: number; finalAmountPaisa?: number } = {
     framesPlayed: safeFrames,
   };
-  if (session.status === "awaiting_payment" && session.mode === "pool") {
+  if (session.status === "awaiting_payment" && session.billingType === "frame") {
     const playFeePaisa = calculatePoolFrameBill(session.ratePerFramePaisa, safeFrames).totalPaisa;
     const menuSubtotalPaisa = calculateMenuSubtotalPaisa(session.menuItems);
     patch.playFeePaisa = playFeePaisa;
@@ -695,7 +723,7 @@ export async function updateSessionMenuItems(
     const playFeePaisa =
       session.playFeePaisa !== null
         ? session.playFeePaisa
-        : session.mode === "pool"
+        : session.billingType === "frame"
         ? calculatePoolFrameBill(session.ratePerFramePaisa, session.framesPlayed).totalPaisa
         : calculatePayAsYouGoBill({ ratePerMinutePaisa: session.ratePerMinutePaisa }, session.durationSeconds ?? 0)
             .totalPaisa;
@@ -744,6 +772,7 @@ export async function getLivePlayerSession(sessionId: string, serverNow = new Da
       tableNumber: table.tableNumber,
       name: table.name,
       mode: table.mode,
+      billingType: resolveTableBillingType(table),
       status: table.status,
     },
     session: safeSession,

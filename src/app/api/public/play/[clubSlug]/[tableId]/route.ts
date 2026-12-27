@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { getClubConfigBySlug, getStore } from "@/lib/db";
 import { getAuthenticatedClubStaff, getPlayerSessionCookie } from "@/lib/auth";
 import { sha256 } from "@/lib/crypto";
-import { perMinuteToHourlyPaisa } from "@/lib/billing";
+import { perMinuteToHourlyPaisa, resolveTableBillingType } from "@/lib/billing";
 
 export const dynamic = "force-dynamic";
 
@@ -24,6 +24,7 @@ export async function GET(
   }
   const effectiveRpm = table.customRatePerMinutePaisa ?? config.ratePerMinutePaisa;
   const effectiveRpf = table.customRatePerFramePaisa ?? config.ratePerFramePaisa;
+  const billingType = resolveTableBillingType(table);
 
   let activeSessionId: string | null = null;
   let isSessionOwner = false;
@@ -51,6 +52,7 @@ export async function GET(
       tableNumber: table.tableNumber,
       name: table.name,
       mode: table.mode,
+      billingType,
       status: table.status,
       ratePerMinutePaisa: effectiveRpm,
       hourlyRatePaisa: perMinuteToHourlyPaisa(effectiveRpm),

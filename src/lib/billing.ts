@@ -1,7 +1,53 @@
-import { formatNpr } from "@/lib/money";
-import type { MenuBillItem } from "@/lib/types";
+import { formatNpr, paisaToRupees } from "@/lib/money";
+import type { MenuBillItem, TableBillingType, TableMode } from "@/lib/types";
 
 export const DEFAULT_POOL_RATE_PER_FRAME_PAISA = 5000; // Rs. 50 / frame
+
+/**
+ * Determines whether a table runs in live-timer minute billing ("minute") or frame billing ("frame").
+ * - Whenever Rate / min is filled (> 0), live timer ticks and bills per minute (on either Snooker or Pool).
+ * - Whenever Rate / min is empty and Rate / frame is filled (> 0), no timer ticks; bills per frame.
+ * - Fallback if neither custom rate is set yet: Pool -> "frame", Snooker -> "minute".
+ */
+export function resolveTableBillingType(table: {
+  mode: TableMode;
+  customRatePerMinutePaisa: number | null;
+  customRatePerFramePaisa: number | null;
+}): TableBillingType {
+  const hasMin =
+    table.customRatePerMinutePaisa !== null &&
+    table.customRatePerMinutePaisa !== undefined &&
+    table.customRatePerMinutePaisa > 0;
+  const hasFrame =
+    table.customRatePerFramePaisa !== null &&
+    table.customRatePerFramePaisa !== undefined &&
+    table.customRatePerFramePaisa > 0;
+  if (hasMin) return "minute";
+  if (hasFrame) return "frame";
+  return table.mode === "pool" ? "frame" : "minute";
+}
+
+export function formatCompactNprAmount(paisa: number): string {
+  const rs = paisaToRupees(paisa);
+  return Number.isInteger(rs) ? String(rs) : rs.toFixed(2);
+}
+
+/**
+ * Formats a concise, unmistakable label for Table QRs and cards:
+ * e.g. "Snooker • NPR 30/min" or "Pool • NPR 50/frame"
+ */
+export function formatTableModeRateLabel(params: {
+  mode: TableMode;
+  billingType: TableBillingType;
+  ratePerMinutePaisa: number;
+  ratePerFramePaisa: number;
+}): string {
+  const typeLabel = params.mode === "pool" ? "Pool" : "Snooker";
+  if (params.billingType === "frame") {
+    return `${typeLabel} • NPR ${formatCompactNprAmount(params.ratePerFramePaisa)}/frame`;
+  }
+  return `${typeLabel} • NPR ${formatCompactNprAmount(params.ratePerMinutePaisa)}/min`;
+}
 
 export const MENU_SUGGESTIONS: readonly string[] = [
   "Momo (Veg)",

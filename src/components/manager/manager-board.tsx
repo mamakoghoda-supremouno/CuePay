@@ -6,6 +6,7 @@ import {
   AlertTriangle,
   Banknote,
   Bell,
+  BellRing,
   Building2,
   CheckCircle2,
   Clock,
@@ -41,7 +42,9 @@ import {
   calculatePayAsYouGoBill,
   calculatePoolFrameBill,
   DEFAULT_POOL_RATE_PER_FRAME_PAISA,
+  formatTableModeRateLabel,
   normalizeMenuItems,
+  resolveTableBillingType,
 } from "@/lib/billing";
 import { getSyncedNow, startClockSync } from "@/lib/clock-sync";
 import { isFirebaseConfigured, subscribeClubSessions, subscribeClubTables } from "@/lib/firebase";
@@ -54,6 +57,12 @@ import {
   loadOfflineQueue,
   saveDashboardCache,
 } from "@/lib/offline-store";
+import {
+  enableDevicePushNotifications,
+  getDevicePushStatus,
+  showLocalOsNotification,
+} from "@/lib/push-client";
+import { playCuePayChime } from "@/lib/sound";
 import type {
   HouseAccount,
   HouseConfig,
@@ -61,6 +70,7 @@ import type {
   MenuBillItem,
   SettledBillRecord,
   SettlementMethod,
+  TableBillingType,
   TableMode,
 } from "@/lib/types";
 
@@ -182,26 +192,7 @@ function formatPaymentMethodLabel(method: SettlementMethod): string {
 }
 
 function playSubtleChime(urgent = false) {
-  try {
-    const AudioCtx =
-      window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = urgent ? "triangle" : "sine";
-    osc.frequency.setValueAtTime(urgent ? 780 : 660, now);
-    osc.frequency.exponentialRampToValueAtTime(urgent ? 1040 : 880, now + 0.16);
-    gain.gain.setValueAtTime(urgent ? 0.11 : 0.08, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.42);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.43);
-  } catch {
-    // ignore browser autoplay restriction
-  }
+  playCuePayChime(urgent);
 }
 
 /**
@@ -290,6 +281,8 @@ export function ManagerBoard({
   const [modeFilter, setModeFilter] = useState<"all" | TableMode>("all");
   const [soundOn, setSoundOn] = useState(true);
   const [tvMode, setTvMode] = useState(false);
+  const [notifEnabled, setNotifEnabled] = useState(false);
+  const [notifBusy, setNotifBusy] = useState(false);
   const soundOnRef = useRef(true);
   soundOnRef.current = soundOn;
 
@@ -402,12 +395,22 @@ export function ManagerBoard({
         setIsOnline(true);
         commitDashboardSnapshot(json);
 
-        // Chime + toast if a new player End Game request just arrived
+        // Chime + toast + local OS alert if a new player End Game request just arrived
         const nextReqIds = new Set(json.endGameRequests.map((t) => t.id));
         for (const t of json.endGameRequests) {
           if (!prevEndReqIdsRef.current.has(t.id)) {
+            const modeLabel = t.mode === "pool" ? "Pool" : "Snooker";
+            const billText = formatNpr(t.activeSession?.currentAmountPaisa ?? 0);
+            const alertBody = `${t.name} (${modeLabel}) requested checkout • Bill: ${billText}`;
             if (soundOnRef.current) playSubtleChime(true);
-            pushToast(`${t.name} — Player requested End Game! Confirm on table card.`, "rose");
+            pushToast(alertBody, "rose");
+            void showLocalOsNotification({
+              title: "CuePay — Game Ended",
+              body: alertBody,
+              tag: t.id,
+              tableId: t.id,
+              url: `/?checkoutTable=${encodeURIComponent(t.id)}`,
+            });
           }
         }
         prevEndReqIdsRef.current = nextReqIds;
@@ -491,6 +494,60 @@ export function ManagerBoard({
     return startClockSync();
   }, []);
 
+  // Check current notification permission without auto-prompting + listen to SW push/focus messages
+  useEffect(() => {
+    let mounted = true;
+    void getDevicePushStatus().then((st) => {
+      if (mounted) {
+        setNotifEnabled(st.permission === "granted");
+      }
+    });
+
+    const handleFocusTable = (tableId: string | null) => {
+      if (!tableId) return;
+      const curr = dataRef.current;
+      const target = curr?.tables.find((t) => t.id === tableId);
+      if (target && target.status === "awaiting_payment" && target.activeSession) {
+        openSettleForTable(target);
+        return;
+      }
+      const el = document.getElementById(`table-card-${tableId}`);
+      el?.scrollIntoView({ behavior: "smooth", block: "center" });
+    };
+
+    const onSwMessage = (event: MessageEvent) => {
+      const msgData = event.data as { type?: string; tableId?: string; payload?: { body?: string } } | null;
+      if (!msgData?.type) return;
+      if (msgData.type === "CUEPAY_PUSH_RECEIVED") {
+        if (soundOnRef.current) playSubtleChime(true);
+        if (msgData.payload?.body) {
+          pushToastRef.current(msgData.payload.body, "rose");
+        }
+        void loadOverviewRef.current();
+      } else if (msgData.type === "CUEPAY_FOCUS_TABLE") {
+        handleFocusTable(msgData.tableId ?? null);
+      }
+    };
+
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.addEventListener("message", onSwMessage);
+    }
+
+    // Handle deep link from OS notification click: /?checkoutTable=<tableId>
+    const params = new URLSearchParams(window.location.search);
+    const checkoutTable = params.get("checkoutTable");
+    if (checkoutTable) {
+      setTimeout(() => handleFocusTable(checkoutTable), 500);
+    }
+
+    return () => {
+      mounted = false;
+      if ("serviceWorker" in navigator) {
+        navigator.serviceWorker.removeEventListener("message", onSwMessage);
+      }
+    };
+  }, [openSettleForTable]);
+
   // Merge live Firestore session docs directly into React state (ZERO redundant /api/dashboard/overview re-reads)
   const mergeFirestoreSessions = useCallback(
     (docs: Array<Record<string, unknown>>) => {
@@ -536,6 +593,10 @@ export function ManagerBoard({
 
         const nextStatus = doc.status === "awaiting_payment" ? ("awaiting_payment" as const) : ("active" as const);
         const mode: TableMode = doc.mode === "pool" ? "pool" : t.mode === "pool" ? "pool" : "snooker";
+        const billingType: TableBillingType =
+          doc.billingType === "frame" || doc.billingType === "minute"
+            ? doc.billingType
+            : t.billingType || resolveTableBillingType(t);
         const sessionNumber = typeof doc.sessionNumber === "number" ? Math.max(1, doc.sessionNumber) : 1;
         const startedAt = String(doc.startedAt || new Date().toISOString());
         const startedAtMs =
@@ -561,7 +622,7 @@ export function ManagerBoard({
             ? doc.durationSeconds
             : Math.max(0, Math.floor((getSyncedNow() - startedAtMs) / 1000));
         const computedPlayCostPaisa =
-          mode === "pool"
+          billingType === "frame"
             ? calculatePoolFrameBill(ratePerFramePaisa, framesPlayed).totalPaisa
             : calculatePayAsYouGoBill({ ratePerMinutePaisa }, durationSeconds).totalPaisa;
         const playCostPaisa =
@@ -594,6 +655,7 @@ export function ManagerBoard({
           t.activeSession.id === id &&
           t.activeSession.status === nextStatus &&
           t.activeSession.mode === mode &&
+          t.activeSession.billingType === billingType &&
           t.activeSession.framesPlayed === framesPlayed &&
           t.activeSession.playerCount === playerCount &&
           t.activeSession.startedAtMs === startedAtMs &&
@@ -613,6 +675,7 @@ export function ManagerBoard({
             id,
             status: nextStatus,
             mode,
+            billingType,
             sessionNumber,
             playerCount,
             ratePerMinutePaisa,
@@ -673,6 +736,12 @@ export function ManagerBoard({
           tableName: matchedTable?.name || "Table",
           tableNumber: matchedTable?.tableNumber ?? 0,
           mode: d.mode === "pool" ? "pool" : "snooker",
+          billingType:
+            d.billingType === "frame" || d.billingType === "minute"
+              ? d.billingType
+              : d.mode === "pool"
+              ? "frame"
+              : "minute",
           sessionNumber: typeof d.sessionNumber === "number" ? Math.max(1, d.sessionNumber) : 1,
           playerCount: typeof d.playerCount === "number" ? d.playerCount : 2,
           framesPlayed: typeof d.framesPlayed === "number" ? Math.max(1, d.framesPlayed) : 1,
@@ -710,8 +779,18 @@ export function ManagerBoard({
       const nextReqIds = new Set(nextSnap.endGameRequests.map((t) => t.id));
       for (const t of nextSnap.endGameRequests) {
         if (!prevEndReqIdsRef.current.has(t.id)) {
+          const modeLabel = t.mode === "pool" ? "Pool" : "Snooker";
+          const billText = formatNpr(t.activeSession?.currentAmountPaisa ?? 0);
+          const alertBody = `${t.name} (${modeLabel}) requested checkout • Bill: ${billText}`;
           if (soundOnRef.current) playSubtleChime(true);
-          pushToast(`${t.name} — Player requested End Game! Confirm on table card.`, "rose");
+          pushToast(alertBody, "rose");
+          void showLocalOsNotification({
+            title: "CuePay — Game Ended",
+            body: alertBody,
+            tag: t.id,
+            tableId: t.id,
+            url: `/?checkoutTable=${encodeURIComponent(t.id)}`,
+          });
         }
       }
       prevEndReqIdsRef.current = nextReqIds;
@@ -875,8 +954,9 @@ export function ManagerBoard({
       const optimisticStartedAtMs = Math.round(getSyncedNow());
       const optimisticIso = new Date(optimisticStartedAtMs).toISOString();
       const tempSessionId = `opt_${table.id}_${optimisticStartedAtMs}`;
-      const isPool = table.mode === "pool";
-      const initialPlayCost = isPool
+      const billingType = table.billingType || resolveTableBillingType(table);
+      const isFrameBilling = billingType === "frame";
+      const initialPlayCost = isFrameBilling
         ? table.effectiveRatePerFramePaisa ?? DEFAULT_POOL_RATE_PER_FRAME_PAISA
         : table.effectiveRatePerMinutePaisa;
 
@@ -889,6 +969,7 @@ export function ManagerBoard({
                 id: tempSessionId,
                 status: "active" as const,
                 mode: t.mode,
+                billingType,
                 sessionNumber: 1,
                 playerCount: 2,
                 ratePerMinutePaisa: t.effectiveRatePerMinutePaisa,
@@ -953,6 +1034,10 @@ export function ManagerBoard({
                       json.session.mode === "pool" || json.session.mode === "snooker"
                         ? json.session.mode
                         : t.activeSession.mode,
+                    billingType:
+                      json.session.billingType === "frame" || json.session.billingType === "minute"
+                        ? json.session.billingType
+                        : t.activeSession.billingType,
                     sessionNumber:
                       typeof json.session.sessionNumber === "number"
                         ? json.session.sessionNumber
@@ -1014,8 +1099,8 @@ export function ManagerBoard({
       const sessionId = table.activeSession.id;
       const nowMs = Math.round(getSyncedNow());
       const elapsedSec = Math.max(0, Math.floor((nowMs - table.activeSession.startedAtMs) / 1000));
-      const isPool = table.activeSession.mode === "pool";
-      const playCostPaisa = isPool
+      const isFrameBilling = table.activeSession.billingType === "frame";
+      const playCostPaisa = isFrameBilling
         ? calculatePoolFrameBill(table.activeSession.ratePerFramePaisa, table.activeSession.framesPlayed)
             .totalPaisa
         : calculatePayAsYouGoBill({ ratePerMinutePaisa: table.activeSession.ratePerMinutePaisa }, elapsedSec)
@@ -1232,6 +1317,7 @@ export function ManagerBoard({
         tableName: target.name,
         tableNumber: target.tableNumber,
         mode: target.activeSession.mode,
+        billingType: target.activeSession.billingType,
         sessionNumber: target.activeSession.sessionNumber,
         playerCount: target.activeSession.playerCount,
         framesPlayed: target.activeSession.framesPlayed,
@@ -1502,7 +1588,7 @@ export function ManagerBoard({
         const playCostPaisa =
           sess.status === "awaiting_payment"
             ? sess.playCostPaisa
-            : sess.mode === "pool"
+            : sess.billingType === "frame"
             ? calculatePoolFrameBill(sess.ratePerFramePaisa, sess.framesPlayed).totalPaisa
             : calculatePayAsYouGoBill({ ratePerMinutePaisa: sess.ratePerMinutePaisa }, elapsedSec)
                 .totalPaisa;
@@ -1665,6 +1751,17 @@ export function ManagerBoard({
     []
   );
 
+  const handleEnableHeaderNotifications = useCallback(async () => {
+    setNotifBusy(true);
+    try {
+      const res = await enableDevicePushNotifications();
+      setNotifEnabled(res.permission === "granted");
+      pushToast(res.message, res.ok ? "emerald" : "amber");
+    } finally {
+      setNotifBusy(false);
+    }
+  }, [pushToast]);
+
   const handleSignOut = useCallback(async () => {
     clearVerifiedAccountCache(account.clubId);
     await fetch("/api/accounts/logout", { method: "POST" }).catch(() => undefined);
@@ -1766,6 +1863,39 @@ export function ManagerBoard({
 
             {/* 3-Mode Theme Switcher (Dark / Gray / Light) */}
             <ThemeSwitcher compact />
+
+            {/* Enable Device Push Notifications button (user-triggered only, never auto-spams) */}
+            {!tvMode && (
+              <Button
+                size="sm"
+                variant={notifEnabled ? "ghost" : "secondary"}
+                disabled={notifBusy}
+                onClick={handleEnableHeaderNotifications}
+                className={
+                  notifEnabled
+                    ? "text-emerald-300"
+                    : "border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
+                }
+                title={
+                  notifEnabled
+                    ? "Device notifications enabled (click to re-sync)"
+                    : "Enable OS push notifications with sound when a player ends a game"
+                }
+              >
+                {notifEnabled ? (
+                  <BellRing className="h-4 w-4 text-emerald-400" />
+                ) : (
+                  <Bell className="h-4 w-4 text-amber-300" />
+                )}
+                <span className="hidden sm:inline">
+                  {notifBusy
+                    ? "Enabling..."
+                    : notifEnabled
+                    ? "Alerts On"
+                    : "Enable Notifications"}
+                </span>
+              </Button>
+            )}
 
             <Button
               size="icon"
@@ -1954,32 +2084,18 @@ export function ManagerBoard({
             </Card>
 
             <Card className="p-4">
-              <div className="text-xs text-slate-400">Default Rates</div>
+              <div className="text-xs text-slate-400">Club Tables</div>
               <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                 <span className="text-xl sm:text-2xl font-bold text-white tabular-nums">
-                  {formatNpr(data.config.ratePerMinutePaisa)}/m
+                  {snookerCount} Snooker
                 </span>
-                <span className="text-xs text-slate-400">
-                  • Pool {formatNpr(data.config.ratePerFramePaisa ?? DEFAULT_POOL_RATE_PER_FRAME_PAISA)}/fr
+                <span className="text-xs text-sky-300 font-semibold">
+                  • {poolCount} Pool
                 </span>
               </div>
-              {(() => {
-                const customCount = data.tables.filter(
-                  (t) =>
-                    t.mode === "pool"
-                      ? t.customRatePerFramePaisa !== null
-                      : t.customRatePerMinutePaisa !== null
-                ).length;
-                return customCount > 0 ? (
-                  <div className="text-[11px] text-amber-300/90 mt-0.5">
-                    {customCount} {customCount === 1 ? "table has" : "tables have"} custom rate
-                  </div>
-                ) : (
-                  <div className="text-[11px] text-slate-500 mt-0.5">
-                    {snookerCount} Snooker • {poolCount} Pool
-                  </div>
-                );
-              })()}
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                Configure per-table rates in Manager&apos;s Vault
+              </div>
             </Card>
           </div>
         )}
@@ -2175,6 +2291,7 @@ export function ManagerBoard({
                   clubName={data.config.clubName}
                   tableName={settleModal.table.name}
                   mode={settleModal.table.activeSession.mode}
+                  billingType={settleModal.table.activeSession.billingType}
                   sessionNumber={settleModal.table.activeSession.sessionNumber}
                   dateTimeIso={
                     settleModal.table.activeSession.endedAt || settleModal.table.activeSession.startedAt
@@ -2188,7 +2305,7 @@ export function ManagerBoard({
                   playCostPaisa={settleModal.table.activeSession.playCostPaisa}
                   grandTotalPaisa={settleModal.table.activeSession.currentAmountPaisa}
                   onAdjustFrames={
-                    settleModal.table.activeSession.mode === "pool"
+                    settleModal.table.activeSession.billingType === "frame"
                       ? (delta) => void handleAdjustFrames(settleModal.table, delta)
                       : undefined
                   }
@@ -2288,7 +2405,18 @@ export function ManagerBoard({
         {qrModalTable && (
           <div className="space-y-4 text-center">
             <div className="inline-flex flex-col items-center rounded-2xl bg-white p-5">
-              <span className="text-sm font-extrabold text-slate-900 mb-1">{qrModalTable.table.name}</span>
+              <span className="text-sm font-extrabold text-slate-900 mb-0.5">
+                {qrModalTable.table.name}
+              </span>
+              <span className="text-[11px] font-bold text-emerald-700 mb-1.5">
+                {formatTableModeRateLabel({
+                  mode: qrModalTable.table.mode,
+                  billingType:
+                    qrModalTable.table.billingType || resolveTableBillingType(qrModalTable.table),
+                  ratePerMinutePaisa: qrModalTable.table.effectiveRatePerMinutePaisa,
+                  ratePerFramePaisa: qrModalTable.table.effectiveRatePerFramePaisa,
+                })}
+              </span>
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
                 src={qrModalTable.imgUrl}
@@ -2358,7 +2486,7 @@ export function ManagerBoard({
                     {b.tableName} • Session #{Math.max(1, b.sessionNumber || 1)}
                   </div>
                   <div className="text-xs text-slate-400">
-                    {b.mode === "pool"
+                    {b.billingType === "frame"
                       ? `${b.framesPlayed} ${b.framesPlayed === 1 ? "frame" : "frames"}`
                       : formatDurationReadable(b.durationSeconds)}
                     {b.menuSubtotalPaisa > 0 ? ` • Menu ${formatNpr(b.menuSubtotalPaisa)}` : ""} •{" "}

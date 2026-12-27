@@ -199,6 +199,7 @@ function initializeSchema(db: NodeDatabaseSync) {
       session_token_hash TEXT NOT NULL,
       status TEXT NOT NULL CHECK (status IN ('active', 'awaiting_payment', 'paid')) DEFAULT 'active',
       mode TEXT NOT NULL CHECK (mode IN ('snooker', 'pool')) DEFAULT 'snooker',
+      billing_type TEXT NOT NULL CHECK (billing_type IN ('minute', 'frame')) DEFAULT 'minute',
       session_number INTEGER NOT NULL DEFAULT 1,
       player_count INTEGER NOT NULL DEFAULT 2 CHECK (player_count >= 1 AND player_count <= 20),
       rate_per_minute_paisa INTEGER NOT NULL,
@@ -242,6 +243,20 @@ function initializeSchema(db: NodeDatabaseSync) {
     );
 
     CREATE INDEX IF NOT EXISTS idx_email_otps_lookup ON email_otps(lower(email), purpose, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      id TEXT PRIMARY KEY,
+      club_id TEXT NOT NULL REFERENCES house_clubs(id) ON DELETE CASCADE,
+      account_id TEXT NOT NULL,
+      endpoint TEXT NOT NULL,
+      p256dh TEXT NOT NULL,
+      auth TEXT NOT NULL,
+      user_agent TEXT,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_push_subscriptions_club ON push_subscriptions(club_id);
   `);
 
   ensureColumn(db, "house_clubs", "rate_per_frame_paisa", "INTEGER NOT NULL DEFAULT 5000");
@@ -254,6 +269,7 @@ function initializeSchema(db: NodeDatabaseSync) {
   ensureColumn(db, "house_tables", "mode", "TEXT NOT NULL DEFAULT 'snooker'");
   ensureColumn(db, "house_tables", "custom_rate_per_frame_paisa", "INTEGER");
   ensureColumn(db, "house_sessions", "mode", "TEXT NOT NULL DEFAULT 'snooker'");
+  ensureColumn(db, "house_sessions", "billing_type", "TEXT NOT NULL DEFAULT 'minute'");
   ensureColumn(db, "house_sessions", "session_number", "INTEGER NOT NULL DEFAULT 1");
   ensureColumn(db, "house_sessions", "rate_per_frame_paisa", "INTEGER NOT NULL DEFAULT 5000");
   ensureColumn(db, "house_sessions", "frames_played", "INTEGER NOT NULL DEFAULT 1");

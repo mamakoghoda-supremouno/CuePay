@@ -31,7 +31,7 @@ import {
 import { getSyncedNow, startClockSync } from "@/lib/clock-sync";
 import { isFirebaseConfigured, subscribeClubSession } from "@/lib/firebase";
 import { formatDurationReadable, formatNepalTime, formatNpr } from "@/lib/money";
-import type { MenuBillItem, TableMode } from "@/lib/types";
+import type { MenuBillItem, TableBillingType, TableMode } from "@/lib/types";
 
 interface PlayerSessionData {
   serverTime: string;
@@ -50,12 +50,14 @@ interface PlayerSessionData {
     tableNumber: number;
     name: string;
     mode?: TableMode;
+    billingType?: TableBillingType;
     status: string;
   };
   session: {
     id: string;
     status: "active" | "awaiting_payment" | "paid";
     mode?: TableMode;
+    billingType?: TableBillingType;
     sessionNumber?: number;
     playerCount: number;
     ratePerMinutePaisa: number;
@@ -356,13 +358,22 @@ export default function PlayerLiveSessionPage() {
   const finalSeconds = data.session.durationSeconds ?? data.elapsedSeconds;
   const sessionMode: TableMode =
     data.session.mode === "pool" || data.table.mode === "pool" ? "pool" : "snooker";
+  const billingType: TableBillingType =
+    data.session.billingType === "frame" || data.session.billingType === "minute"
+      ? data.session.billingType
+      : data.table.billingType === "frame" || data.table.billingType === "minute"
+      ? data.table.billingType
+      : sessionMode === "pool"
+      ? "frame"
+      : "minute";
+  const isFrameBilling = billingType === "frame";
   const framesPlayed = Math.max(1, data.session.framesPlayed ?? 1);
   const ratePerFramePaisa = data.session.ratePerFramePaisa ?? DEFAULT_POOL_RATE_PER_FRAME_PAISA;
   const menuItems = data.session.menuItems ?? [];
   const menuSubtotalPaisa = data.session.menuSubtotalPaisa ?? calculateMenuSubtotalPaisa(menuItems);
   const playCostPaisa =
     data.session.playFeePaisa ??
-    (sessionMode === "pool"
+    (isFrameBilling
       ? calculatePoolFrameBill(ratePerFramePaisa, framesPlayed).totalPaisa
       : data.bill.playCostPaisa ?? data.bill.rawChargePaisa);
   const finalTotalPaisa = data.session.finalAmountPaisa ?? playCostPaisa + menuSubtotalPaisa;
@@ -404,10 +415,21 @@ export default function PlayerLiveSessionPage() {
 
               <div>
                 <p className="text-xs uppercase tracking-wider text-slate-400">{data.clubName}</p>
-                <h1 className="text-2xl font-bold text-white mt-0.5">{data.table.name}</h1>
+                <div className="flex items-center justify-center gap-2 flex-wrap mt-0.5">
+                  <h1 className="text-2xl font-bold text-white">{data.table.name}</h1>
+                  <span
+                    className={`rounded-full border px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wider ${
+                      sessionMode === "pool"
+                        ? "border-sky-500/40 bg-sky-500/15 text-sky-300"
+                        : "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                    }`}
+                  >
+                    {sessionMode === "pool" ? "Pool" : "Snooker"}
+                  </span>
+                </div>
               </div>
 
-              {sessionMode === "pool" ? (
+              {isFrameBilling ? (
                 <>
                   <div>
                     <div className="text-xs uppercase tracking-widest text-slate-400">Frames Played</div>
@@ -416,7 +438,7 @@ export default function PlayerLiveSessionPage() {
                     </div>
                   </div>
                   <div className="inline-flex flex-col items-center rounded-2xl border border-sky-500/35 bg-slate-950/85 px-7 py-3.5">
-                    <span className="text-[11px] uppercase tracking-wider text-slate-400">Live Bill</span>
+                    <span className="text-[11px] uppercase tracking-wider text-slate-400">Running Bill</span>
                     <span className="text-4xl font-bold text-sky-300 tabular-nums mt-0.5">
                       {formatNpr(playCostPaisa + menuSubtotalPaisa)}
                     </span>
@@ -436,6 +458,24 @@ export default function PlayerLiveSessionPage() {
             </div>
 
             <CardContent className="p-6 space-y-4">
+              {menuItems.length > 0 && (
+                <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3.5 space-y-2 text-xs">
+                  <div className="flex items-center justify-between font-semibold text-amber-200">
+                    <span>Menu Items ({menuItems.length})</span>
+                    <span className="font-mono tabular-nums">{formatNpr(menuSubtotalPaisa)}</span>
+                  </div>
+                  <div className="space-y-1 text-slate-300">
+                    {menuItems.map((item) => (
+                      <div key={item.id} className="flex items-center justify-between gap-2">
+                        <span className="truncate">
+                          {item.name} × {item.qty}
+                        </span>
+                        <span className="font-mono tabular-nums text-white">{formatNpr(item.amountPaisa)}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-3 rounded-xl border border-slate-800 bg-slate-950/60 p-4 text-xs">
                 <div>
                   <span className="text-slate-500 block">Started (NPT)</span>
@@ -508,6 +548,7 @@ export default function PlayerLiveSessionPage() {
                 clubName={data.clubName}
                 tableName={data.table.name}
                 mode={sessionMode}
+                billingType={billingType}
                 sessionNumber={data.session.sessionNumber ?? 1}
                 dateTimeIso={data.session.endedAt || data.session.startedAt}
                 durationSeconds={finalSeconds}
@@ -667,7 +708,7 @@ export default function PlayerLiveSessionPage() {
               {endError}
             </div>
           )}
-          {sessionMode === "pool" ? (
+          {isFrameBilling ? (
             <div className="rounded-xl border border-slate-800 bg-slate-950 p-4 flex items-center justify-between">
               <div>
                 <div className="text-xs text-slate-400">Frames Played</div>

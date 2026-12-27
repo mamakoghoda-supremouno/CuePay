@@ -27,8 +27,10 @@ import type {
   HouseAccount,
   HouseConfig,
   OtpPurpose,
+  PushSubscriptionRecord,
   SnookerTable,
   SubscriptionTier,
+  TableBillingType,
   TableMode,
   TableSession,
   ThemeMode,
@@ -204,6 +206,13 @@ function mapSessionDoc(raw: Record<string, unknown>): TableSession {
       : new Date(startedAt).getTime();
   const rawMode = String(raw.mode || "snooker");
   const mode: TableMode = rawMode === "pool" ? "pool" : "snooker";
+  const rawBilling = raw.billingType ? String(raw.billingType) : "";
+  const billingType: TableBillingType =
+    rawBilling === "frame" || rawBilling === "minute"
+      ? rawBilling
+      : mode === "pool"
+      ? "frame"
+      : "minute";
   const menuItems = Array.isArray(raw.menuItems)
     ? normalizeMenuItems(raw.menuItems as Array<{ id?: string; name: string; qty: number; ratePaisa: number }>)
     : [];
@@ -218,6 +227,7 @@ function mapSessionDoc(raw: Record<string, unknown>): TableSession {
     sessionTokenHash: String(raw.sessionTokenHash || ""),
     status: (raw.status as TableSession["status"]) || "active",
     mode,
+    billingType,
     sessionNumber: Math.max(1, Number(raw.sessionNumber || 1)),
     playerCount: Number(raw.playerCount || 2),
     ratePerMinutePaisa: Number(raw.ratePerMinutePaisa || 500),
@@ -604,8 +614,8 @@ export const firestoreStore: DataStore = {
   async deleteClub(clubId: string) {
     invalidateCachedClub(clubId);
     const db = requireFirestore();
-    // Delete tables & sessions subcollections
-    for (const sub of ["tables", "sessions"]) {
+    // Delete tables, sessions & push_subscriptions subcollections
+    for (const sub of ["tables", "sessions", "push_subscriptions"]) {
       const snap = await getDocs(collection(db, "clubs", clubId, sub));
       await Promise.all(snap.docs.map((d) => deleteDoc(doc(db, "clubs", clubId, sub, d.id))));
     }
@@ -887,5 +897,40 @@ export const firestoreStore: DataStore = {
       syncSessionToFirestore(mapped.clubId, safe),
     ]);
     return mapped;
+  },
+
+  async savePushSubscription(sub: PushSubscriptionRecord) {
+    const db = requireFirestore();
+    await setDoc(doc(db, "clubs", sub.clubId, "push_subscriptions", sub.id), sub, { merge: true });
+  },
+
+  async listClubPushSubscriptions(clubId: string) {
+    const db = requireFirestore();
+    const snap = await getDocs(collection(db, "clubs", clubId, "push_subscriptions"));
+    const items: PushSubscriptionRecord[] = [];
+    for (const d of snap.docs) {
+      const raw = d.data() as Record<string, unknown>;
+      const keys = (raw.keys || {}) as Record<string, unknown>;
+      if (!raw.endpoint || !keys.p256dh || !keys.auth) continue;
+      items.push({
+        id: d.id,
+        clubId: String(raw.clubId || clubId),
+        accountId: String(raw.accountId || ""),
+        endpoint: String(raw.endpoint),
+        keys: {
+          p256dh: String(keys.p256dh),
+          auth: String(keys.auth),
+        },
+        userAgent: raw.userAgent ? String(raw.userAgent) : null,
+        createdAt: String(raw.createdAt || new Date().toISOString()),
+        updatedAt: String(raw.updatedAt || new Date().toISOString()),
+      });
+    }
+    return items;
+  },
+
+  async deletePushSubscription(clubId: string, subId: string) {
+    const db = requireFirestore();
+    await deleteDoc(doc(db, "clubs", clubId, "push_subscriptions", subId)).catch(() => {});
   },
 };

@@ -19,6 +19,7 @@ import type {
   MenuBillItem,
   SnookerTable,
   SubscriptionTier,
+  TableBillingType,
   TableMode,
   TableSession,
   ThemeMode,
@@ -159,6 +160,13 @@ export function mapTableSession(r: Row): TableSession {
       : new Date(startedAt).getTime();
   const rawMode = String(r.mode || "snooker");
   const mode: TableMode = rawMode === "pool" ? "pool" : "snooker";
+  const rawBilling = r.billing_type ? String(r.billing_type) : "";
+  const billingType: TableBillingType =
+    rawBilling === "frame" || rawBilling === "minute"
+      ? rawBilling
+      : mode === "pool"
+      ? "frame"
+      : "minute";
   const menuItems = parseMenuItemsJson(r.menu_items_json);
   const menuSubtotalPaisa =
     r.menu_subtotal_paisa !== null && r.menu_subtotal_paisa !== undefined && Number.isFinite(Number(r.menu_subtotal_paisa))
@@ -171,6 +179,7 @@ export function mapTableSession(r: Row): TableSession {
     sessionTokenHash: String(r.session_token_hash),
     status: r.status as TableSession["status"],
     mode,
+    billingType,
     sessionNumber: Math.max(1, Number(r.session_number || 1)),
     playerCount: Number(r.player_count || 2),
     ratePerMinutePaisa: Number(r.rate_per_minute_paisa),

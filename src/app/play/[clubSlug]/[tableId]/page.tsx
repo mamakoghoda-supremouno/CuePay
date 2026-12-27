@@ -19,6 +19,7 @@ interface PlayLandingData {
     tableNumber: number;
     name: string;
     mode?: "snooker" | "pool";
+    billingType?: "minute" | "frame";
     status: "available" | "active" | "awaiting_payment";
     ratePerMinutePaisa: number;
     hourlyRatePaisa: number;
@@ -122,6 +123,9 @@ export default function PlayerQrLandingPage() {
   }
 
   const isAvailable = data.table.status === "available";
+  const tableMode = data.table.mode === "pool" ? "pool" : "snooker";
+  const isFrameBilling =
+    data.table.billingType ? data.table.billingType === "frame" : tableMode === "pool";
 
   return (
     <div className="min-h-screen flex flex-col items-center justify-between p-4 py-8">
@@ -135,7 +139,18 @@ export default function PlayerQrLandingPage() {
             <div className="flex items-start justify-between gap-3">
               <div>
                 <p className="text-xs font-semibold uppercase tracking-wider text-emerald-400">{data.clubName}</p>
-                <h1 className="text-3xl font-bold text-white mt-1">{data.table.name}</h1>
+                <div className="flex items-center gap-2 flex-wrap mt-1">
+                  <h1 className="text-3xl font-bold text-white">{data.table.name}</h1>
+                  <span
+                    className={`rounded-full border px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wider ${
+                      tableMode === "pool"
+                        ? "border-sky-500/40 bg-sky-500/15 text-sky-300"
+                        : "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                    }`}
+                  >
+                    {tableMode === "pool" ? "Pool" : "Snooker"}
+                  </span>
+                </div>
               </div>
               <StatusBadge status={data.table.status} />
             </div>
@@ -149,6 +164,8 @@ export default function PlayerQrLandingPage() {
                   <Clock className="h-4 w-4 animate-pulse" />
                   {data.table.status === "awaiting_payment"
                     ? "Game ended — View bill & Payment QR"
+                    : isFrameBilling
+                    ? "Frame game is currently live on this table"
                     : "Game is currently live on this table"}
                 </div>
                 <Button
@@ -157,19 +174,21 @@ export default function PlayerQrLandingPage() {
                 >
                   {data.table.status === "awaiting_payment"
                     ? "Open Checkout & Payment QR"
+                    : isFrameBilling
+                    ? "Open Live Frame Arena"
                     : "Open Live Synced Timer"}{" "}
                   <ArrowRight className="h-4 w-4" />
                 </Button>
               </div>
             )}
 
-            {/* Rate Box (Snooker /min or Pool /frame) */}
+            {/* Mode-Aware Rate Box (Rate / min timer arena OR Rate / frame counter arena) */}
             <div className="rounded-2xl border border-slate-800 bg-slate-950/75 p-5 space-y-3">
-              {data.table.mode === "pool" ? (
+              {isFrameBilling ? (
                 <>
                   <div className="flex items-baseline justify-between">
                     <span className="text-xs font-medium uppercase tracking-wider text-slate-400">
-                      Pool Frame Rate
+                      {tableMode === "pool" ? "Pool Frame Rate" : "Frame Rate"}
                     </span>
                     <div className="text-right">
                       <span className="text-3xl font-bold text-sky-400 tabular-nums">
@@ -179,9 +198,9 @@ export default function PlayerQrLandingPage() {
                     </div>
                   </div>
                   <div className="flex items-center justify-between border-t border-slate-800/80 pt-3 text-xs text-slate-300">
-                    <span>Billed per frame played</span>
+                    <span>Billed per frame played (no timer)</span>
                     <span className="rounded-full bg-sky-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-sky-300">
-                      Pool Mode
+                      Frame Arena
                     </span>
                   </div>
                 </>
@@ -189,7 +208,7 @@ export default function PlayerQrLandingPage() {
                 <>
                   <div className="flex items-baseline justify-between">
                     <span className="text-xs font-medium uppercase tracking-wider text-slate-400">
-                      Pay-As-You-Go Rate
+                      {tableMode === "pool" ? "Pool Timer Rate" : "Pay-As-You-Go Rate"}
                     </span>
                     <div className="text-right">
                       <span className="text-3xl font-bold text-emerald-400 tabular-nums">
@@ -202,7 +221,7 @@ export default function PlayerQrLandingPage() {
                   <div className="flex items-center justify-between border-t border-slate-800/80 pt-3 text-xs text-slate-300">
                     <span>{formatNpr(data.table.hourlyRatePaisa)} / hour</span>
                     <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-300">
-                      No Minimum Fee
+                      Live Timer Arena
                     </span>
                   </div>
                 </>

@@ -18,7 +18,7 @@ import { LiveTableTimer } from "@/components/live-table-timer";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { StatusBadge } from "@/components/ui/status-badge";
-import { calculatePoolFrameBill } from "@/lib/billing";
+import { calculatePoolFrameBill, formatTableModeRateLabel, resolveTableBillingType } from "@/lib/billing";
 import { formatDurationReadable, formatNepalTime, formatNpr } from "@/lib/money";
 import type { LiveTableCardData } from "@/lib/types";
 
@@ -58,6 +58,10 @@ export const TableCard = React.memo(function TableCard({
   const sess = t.activeSession;
   const activeMode = sess ? sess.mode : t.mode;
   const isPool = activeMode === "pool";
+  const activeBillingType = sess
+    ? sess.billingType
+    : t.billingType || resolveTableBillingType(t);
+  const isFrameBilling = activeBillingType === "frame";
   const hasEndRequest = Boolean(t.status === "active" && sess?.endRequestedAt);
   const startMs = sess
     ? typeof sess.startedAtMs === "number" && Number.isFinite(sess.startedAtMs)
@@ -67,23 +71,27 @@ export const TableCard = React.memo(function TableCard({
 
   const menuItemCount = sess?.menuItems?.length ?? 0;
   const menuSubtotalPaisa = sess?.menuSubtotalPaisa ?? 0;
-  const poolPlayFeePaisa =
-    sess && isPool
+  const framePlayFeePaisa =
+    sess && isFrameBilling
       ? calculatePoolFrameBill(sess.ratePerFramePaisa, sess.framesPlayed).totalPaisa
       : 0;
-  const poolTotalPaisa = poolPlayFeePaisa + menuSubtotalPaisa;
+  const frameTotalPaisa = framePlayFeePaisa + menuSubtotalPaisa;
 
-  const hasCustomRate = isPool
-    ? t.customRatePerFramePaisa !== null
-    : t.customRatePerMinutePaisa !== null;
+  const modeRateSummary = formatTableModeRateLabel({
+    mode: activeMode,
+    billingType: activeBillingType,
+    ratePerMinutePaisa: sess ? sess.ratePerMinutePaisa : t.effectiveRatePerMinutePaisa,
+    ratePerFramePaisa: sess ? sess.ratePerFramePaisa : t.effectiveRatePerFramePaisa,
+  });
 
   return (
     <Card
+      id={`table-card-${t.id}`}
       className={`overflow-hidden transition-colors duration-150 ${
         hasEndRequest
           ? "border-2 border-rose-500 bg-rose-950/20 ring-2 ring-rose-500/30"
           : t.status === "active"
-          ? isPool
+          ? isFrameBilling
             ? "border-sky-400/60 bg-slate-900/95"
             : "border-emerald-500/50 bg-slate-900/95"
           : t.status === "awaiting_payment"
@@ -112,18 +120,7 @@ export const TableCard = React.memo(function TableCard({
               </span>
             </div>
             <p className="text-xs text-slate-400 mt-1 flex flex-wrap items-center gap-1.5">
-              {isPool ? (
-                <span>{formatNpr(t.effectiveRatePerFramePaisa)}/frame</span>
-              ) : (
-                <span>
-                  {formatNpr(t.effectiveRatePerMinutePaisa)}/min • {formatNpr(t.effectiveHourlyRatePaisa)}/hr
-                </span>
-              )}
-              {hasCustomRate && (
-                <span className="rounded-full border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-amber-300">
-                  Custom
-                </span>
-              )}
+              <span>{modeRateSummary}</span>
             </p>
           </div>
           <div className="shrink-0">
@@ -152,7 +149,7 @@ export const TableCard = React.memo(function TableCard({
                 : "border-slate-800 bg-slate-950/85"
             }`}
           >
-            {isPool ? (
+            {isFrameBilling ? (
               <div className="space-y-3">
                 <div className="flex items-baseline justify-between gap-2">
                   <div>
@@ -179,14 +176,14 @@ export const TableCard = React.memo(function TableCard({
                         sess.status === "active" ? "text-sky-300" : "text-amber-300"
                       } ${tvMode ? "text-3xl" : "text-2xl"}`}
                     >
-                      {formatNpr(poolTotalPaisa)}
+                      {formatNpr(frameTotalPaisa)}
                     </div>
                   </div>
                 </div>
 
                 {menuSubtotalPaisa > 0 && (
                   <div className="flex items-center justify-between text-[11px] text-slate-400 tabular-nums">
-                    <span>Frames: {formatNpr(poolPlayFeePaisa)}</span>
+                    <span>Frames: {formatNpr(framePlayFeePaisa)}</span>
                     <span className="text-amber-300 font-medium">
                       + Menu: {formatNpr(menuSubtotalPaisa)} ({menuItemCount})
                     </span>
@@ -265,12 +262,12 @@ export const TableCard = React.memo(function TableCard({
           <div className="rounded-2xl border border-slate-800/70 bg-slate-950/50 p-4 flex items-center justify-between">
             <div>
               <div className="font-mono text-2xl font-bold text-slate-600 tabular-nums">
-                {isPool ? "0 Frames" : "00:00:00"}
+                {isFrameBilling ? "0 Frames" : "00:00:00"}
               </div>
               <div className="text-xs text-slate-500 mt-0.5">
-                {isPool
+                {isFrameBilling
                   ? `Starts at 1 frame (${formatNpr(t.effectiveRatePerFramePaisa)}/frame)`
-                  : "Ready for QR scan or counter start"}
+                  : `Timer mode (${formatNpr(t.effectiveRatePerMinutePaisa)}/min)`}
               </div>
             </div>
             <span className="text-lg font-semibold text-slate-500 tabular-nums">Rs. 0</span>
@@ -411,13 +408,13 @@ export const PaymentQueueRow = React.memo(function PaymentQueueRow({
   onAcceptPay: (table: LiveTableCardData) => void;
 }) {
   const sess = t.activeSession;
-  const isPool = sess?.mode === "pool";
+  const isFrameBilling = sess?.billingType === "frame";
   return (
     <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/35 bg-slate-950/85 p-3.5">
       <div className="min-w-0">
         <div className="font-bold text-white truncate">{t.name}</div>
         <div className="text-xs text-slate-400">
-          {isPool
+          {isFrameBilling
             ? `${sess?.framesPlayed ?? 1} ${(sess?.framesPlayed ?? 1) === 1 ? "frame" : "frames"}`
             : formatDurationReadable(sess?.durationSeconds ?? 0)}{" "}
           {(sess?.menuSubtotalPaisa ?? 0) > 0 && `• Menu ${formatNpr(sess?.menuSubtotalPaisa ?? 0)}`}

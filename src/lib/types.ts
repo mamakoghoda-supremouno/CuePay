@@ -1,5 +1,6 @@
 export type TableLiveStatus = "available" | "active" | "awaiting_payment";
 export type TableMode = "snooker" | "pool";
+export type TableBillingType = "minute" | "frame";
 export type SessionLiveStatus = "active" | "awaiting_payment" | "paid";
 export type SettlementMethod = "khalti" | "esewa" | "bank_qr" | "qr" | "cash";
 export type ThemeMode = "dark" | "gray" | "light";
@@ -84,6 +85,8 @@ export interface TableSession {
   sessionTokenHash: string;
   status: SessionLiveStatus;
   mode: TableMode;
+  /** Active billing mode driven by which rate box was filled ("minute" = live timer, "frame" = frame counter) */
+  billingType: TableBillingType;
   sessionNumber: number;
   playerCount: number;
   ratePerMinutePaisa: number;
@@ -108,6 +111,7 @@ export interface TableSession {
 }
 
 export interface LiveTableCardData extends SnookerTable {
+  billingType: TableBillingType;
   effectiveRatePerMinutePaisa: number;
   effectiveHourlyRatePaisa: number;
   effectiveRatePerFramePaisa: number;
@@ -117,6 +121,7 @@ export interface LiveTableCardData extends SnookerTable {
     id: string;
     status: SessionLiveStatus;
     mode: TableMode;
+    billingType: TableBillingType;
     sessionNumber: number;
     playerCount: number;
     ratePerMinutePaisa: number;
@@ -141,6 +146,7 @@ export interface SettledBillRecord {
   tableNumber: number;
   tableName: string;
   mode: TableMode;
+  billingType: TableBillingType;
   sessionNumber: number;
   playerCount: number;
   framesPlayed: number;
@@ -154,4 +160,18 @@ export interface SettledBillRecord {
   paymentMethod: SettlementMethod;
   settledByName: string | null;
   paidAt: string;
+}
+
+export interface PushSubscriptionRecord {
+  id: string;
+  clubId: string;
+  accountId: string;
+  endpoint: string;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
+  userAgent: string | null;
+  createdAt: string;
+  updatedAt: string;
 }

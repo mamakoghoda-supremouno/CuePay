@@ -177,6 +177,18 @@ export const updateMenuSchema = z.object({
   items: z.array(menuBillItemSchema).max(200),
 });
 
+export const pushSubscriptionSchema = z.object({
+  endpoint: z.string().url("Valid push endpoint URL is required").max(2048),
+  keys: z.object({
+    p256dh: z.string().min(10).max(512),
+    auth: z.string().min(6).max(256),
+  }),
+});
+
+export const deletePushSubscriptionSchema = z.object({
+  endpoint: z.string().url().max(2048),
+});
+
 export const themeSchema = z.object({
   theme: z.enum(["dark", "gray", "light"]),
 });
