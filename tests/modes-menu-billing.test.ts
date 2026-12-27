@@ -13,6 +13,7 @@ import {
   updateTableConfig,
   updateVaultSettings,
 } from "@/lib/house-engine";
+import { resolveTableBillingType } from "@/lib/billing";
 import { rupeesToPaisa } from "@/lib/money";
 import {
   removeClubPushSubscription,
@@ -261,8 +262,50 @@ describe("CuePay Snooker/Pool Modes, Frame Billing & Menu Billing", () => {
     const snap = await getDashboardSnapshot(clubId);
     expect(snap.tables[0].mode).toBe("pool");
     expect(snap.tables[0].billingType).toBe("minute");
+    expect(snap.tables[0].customRatePerMinutePaisa).toBe(rupeesToPaisa(10));
+    expect(snap.tables[0].customRatePerFramePaisa).toBeNull();
     expect(snap.tables[1].mode).toBe("snooker");
     expect(snap.tables[1].billingType).toBe("frame");
+    expect(snap.tables[1].customRatePerMinutePaisa).toBeNull();
+    expect(snap.tables[1].customRatePerFramePaisa).toBe(rupeesToPaisa(120));
+
+    // Legacy safety: if both somehow exist in legacy Firestore data, follow table's mode
+    expect(
+      resolveTableBillingType({
+        mode: "snooker",
+        customRatePerMinutePaisa: 3000,
+        customRatePerFramePaisa: 5000,
+      })
+    ).toBe("minute");
+    expect(
+      resolveTableBillingType({
+        mode: "pool",
+        customRatePerMinutePaisa: 3000,
+        customRatePerFramePaisa: 5000,
+      })
+    ).toBe("frame");
+
+    // Switching Table 1 to Rate / frame = 50 automatically clears Rate / min to null
+    await updateTableConfig(clubId, {
+      tableId: "table-1",
+      mode: "pool",
+      ratePerFrame: 50,
+    });
+    const afterFrame = (await getDashboardSnapshot(clubId)).tables[0];
+    expect(afterFrame.customRatePerFramePaisa).toBe(rupeesToPaisa(50));
+    expect(afterFrame.customRatePerMinutePaisa).toBeNull();
+    expect(afterFrame.billingType).toBe("frame");
+
+    // Switching Table 1 back to Rate / min = 10 automatically clears Rate / frame to null
+    await updateTableConfig(clubId, {
+      tableId: "table-1",
+      mode: "pool",
+      ratePerMin: 10,
+    });
+    const afterMin = (await getDashboardSnapshot(clubId)).tables[0];
+    expect(afterMin.customRatePerMinutePaisa).toBe(rupeesToPaisa(10));
+    expect(afterMin.customRatePerFramePaisa).toBeNull();
+    expect(afterMin.billingType).toBe("minute");
 
     // Start both and verify billing math
     const s1 = await startTableSession({ clubId, tableId: "table-1", serverNow: t0 });

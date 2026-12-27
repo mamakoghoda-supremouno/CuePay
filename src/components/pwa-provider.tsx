@@ -3,6 +3,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { Download } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { installAudioUnlockListener } from "@/lib/sound";
 
 interface BeforeInstallPromptEvent extends Event {
   readonly platforms: string[];
@@ -54,14 +55,17 @@ export function PwaProvider({ children }: { children: React.ReactNode }) {
     window.addEventListener("appinstalled", onAppInstalled);
 
     if ("serviceWorker" in navigator) {
-      navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {
-        // ignore SW registration failure in restricted browsers
+      navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch((err) => {
+        console.warn("[CuePay SW] Registration failed:", err);
       });
     }
+
+    const removeAudioUnlock = installAudioUnlockListener();
 
     return () => {
       window.removeEventListener("beforeinstallprompt", onBeforeInstall);
       window.removeEventListener("appinstalled", onAppInstalled);
+      removeAudioUnlock();
     };
   }, []);
 

@@ -17,12 +17,26 @@ export async function POST() {
       tag: "cuepay-test-notification",
       url: "/",
       silent: false,
+      requireInteraction: false,
+      vibrate: [150, 80, 150],
     });
+
+    let diagnostic: string | null = null;
+    if (!result.configured) {
+      diagnostic = "VAPID keys (NEXT_PUBLIC_VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY) are not configured on the server.";
+    } else if (result.total === 0) {
+      diagnostic = "0 devices subscribed in Firestore for this club. Click Enable Notifications on this device first.";
+    } else if (result.errors.length > 0) {
+      diagnostic = result.errors[0];
+    }
+
     return NextResponse.json({
       ok: true,
       ...result,
+      diagnostic,
     });
   } catch (err) {
+    console.error("[CuePay /api/push/test Error]", err);
     return handleApiError(err);
   }
 }

@@ -1,16 +1,92 @@
 "use client";
 
 let sharedAudioEl: HTMLAudioElement | null = null;
+let sharedAudioCtx: AudioContext | null = null;
+let unlockListenerInstalled = false;
+
+function getAudioContext(): AudioContext | null {
+  if (typeof window === "undefined") return null;
+  if (sharedAudioCtx) return sharedAudioCtx;
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return null;
+  try {
+    sharedAudioCtx = new AudioCtx();
+    return sharedAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+function getChimeAudioElement(): HTMLAudioElement | null {
+  if (typeof window === "undefined") return null;
+  if (!sharedAudioEl) {
+    sharedAudioEl = new Audio("/sounds/chime.wav");
+    sharedAudioEl.preload = "auto";
+  }
+  return sharedAudioEl;
+}
+
+/**
+ * Unlocks browser audio playback (Chrome / Safari / Android WebView) on the first user click/tap
+ * so subsequent Start Game / End Game chimes play reliably without autoplay blocks.
+ */
+export function unlockCuePayAudio(): void {
+  if (typeof window === "undefined") return;
+  try {
+    const ctx = getAudioContext();
+    if (ctx && ctx.state === "suspended") {
+      void ctx.resume().catch(() => undefined);
+    }
+    const el = getChimeAudioElement();
+    if (el) {
+      el.muted = true;
+      const p = el.play();
+      if (p && typeof p.then === "function") {
+        p.then(() => {
+          el.pause();
+          el.currentTime = 0;
+          el.muted = false;
+        }).catch(() => {
+          el.muted = false;
+        });
+      } else {
+        el.pause();
+        el.currentTime = 0;
+        el.muted = false;
+      }
+    }
+  } catch {
+    // ignore browser restrictions
+  }
+}
+
+export function installAudioUnlockListener(): () => void {
+  if (typeof window === "undefined" || unlockListenerInstalled) {
+    return () => {};
+  }
+  unlockListenerInstalled = true;
+  const onFirstGesture = () => {
+    unlockCuePayAudio();
+  };
+  window.addEventListener("pointerdown", onFirstGesture, { once: true, passive: true });
+  window.addEventListener("keydown", onFirstGesture, { once: true, passive: true });
+  return () => {
+    window.removeEventListener("pointerdown", onFirstGesture);
+    window.removeEventListener("keydown", onFirstGesture);
+    unlockListenerInstalled = false;
+  };
+}
 
 function playWebAudioChime(urgent = false) {
   try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === "suspended") {
+      void ctx.resume().catch(() => undefined);
+    }
     const now = ctx.currentTime;
-
     const notes = urgent ? [1046.5, 1318.5, 1567.98] : [880, 1174.66];
     notes.forEach((freq, idx) => {
       const start = now + idx * 0.12;
@@ -38,13 +114,15 @@ function playWebAudioChime(urgent = false) {
 export function playCuePayChime(urgent = false): void {
   if (typeof window === "undefined") return;
   try {
-    if (!sharedAudioEl) {
-      sharedAudioEl = new Audio("/sounds/chime.wav");
-      sharedAudioEl.preload = "auto";
+    const el = getChimeAudioElement();
+    if (!el) {
+      playWebAudioChime(urgent);
+      return;
     }
-    sharedAudioEl.currentTime = 0;
-    sharedAudioEl.volume = urgent ? 0.9 : 0.7;
-    const playPromise = sharedAudioEl.play();
+    el.muted = false;
+    el.currentTime = 0;
+    el.volume = urgent ? 0.9 : 0.72;
+    const playPromise = el.play();
     if (playPromise && typeof playPromise.catch === "function") {
       playPromise.catch(() => {
         playWebAudioChime(urgent);

@@ -42,6 +42,7 @@ import {
   calculatePayAsYouGoBill,
   calculatePoolFrameBill,
   DEFAULT_POOL_RATE_PER_FRAME_PAISA,
+  formatCompactNprAmount,
   formatTableModeRateLabel,
   normalizeMenuItems,
   resolveTableBillingType,
@@ -323,6 +324,8 @@ export function ManagerBoard({
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
   const inFlightTableIdsRef = useRef<Set<string>>(new Set());
   const prevEndReqIdsRef = useRef<Set<string>>(new Set());
+  const seenStartedSessionIdsRef = useRef<Set<string>>(new Set());
+  const hasHydratedOverviewRef = useRef(false);
 
   // Keep latest callbacks in refs so Firestore onSnapshot effect subscribes STRICTLY ONCE per clubId
   const onLockedRef = useRef(onLocked);
@@ -394,6 +397,39 @@ export function ManagerBoard({
         const json = (await res.json()) as DashboardSnapshot;
         setIsOnline(true);
         commitDashboardSnapshot(json);
+
+        // Seed seen started sessions on initial load so reload doesn't chime for already-running games
+        if (!hasHydratedOverviewRef.current) {
+          hasHydratedOverviewRef.current = true;
+          for (const t of json.tables) {
+            if (t.activeSession?.id) {
+              seenStartedSessionIdsRef.current.add(t.activeSession.id);
+            }
+          }
+        } else {
+          for (const t of json.tables) {
+            if (t.status === "active" && t.activeSession?.id && !seenStartedSessionIdsRef.current.has(t.activeSession.id)) {
+              seenStartedSessionIdsRef.current.add(t.activeSession.id);
+              const modeLabel = t.activeSession.mode === "pool" ? "Pool" : "Snooker";
+              const rateText =
+                t.activeSession.billingType === "frame"
+                  ? `NPR ${formatCompactNprAmount(t.activeSession.ratePerFramePaisa)}/frame`
+                  : `NPR ${formatCompactNprAmount(t.activeSession.ratePerMinutePaisa)}/min`;
+              const startMsg = `${t.name} (${modeLabel}) started • ${rateText}`;
+              if (soundOnRef.current) playSubtleChime(false);
+              pushToast(startMsg, "emerald");
+              void showLocalOsNotification({
+                title: "CuePay — Game Started",
+                body: startMsg,
+                tag: `start-${t.id}`,
+                tableId: t.id,
+                url: `/?checkoutTable=${encodeURIComponent(t.id)}`,
+                requireInteraction: false,
+                vibrate: [150, 80, 150],
+              });
+            }
+          }
+        }
 
         // Chime + toast + local OS alert if a new player End Game request just arrived
         const nextReqIds = new Set(json.endGameRequests.map((t) => t.id));
@@ -499,7 +535,7 @@ export function ManagerBoard({
     let mounted = true;
     void getDevicePushStatus().then((st) => {
       if (mounted) {
-        setNotifEnabled(st.permission === "granted");
+        setNotifEnabled(st.permission === "granted" && st.subscribed);
       }
     });
 
@@ -580,6 +616,7 @@ export function ManagerBoard({
       }
 
       const newlyEndedTables: LiveTableCardData[] = [];
+      const newlyStartedTables: LiveTableCardData[] = [];
       const tableById = new Map(current.tables.map((t) => [t.id, t]));
 
       const nextTables: LiveTableCardData[] = current.tables.map((t) => {
@@ -697,6 +734,9 @@ export function ManagerBoard({
         if (t.status !== "awaiting_payment" && nextStatus === "awaiting_payment") {
           newlyEndedTables.push(updated);
         }
+        if (t.status === "available" && nextStatus === "active" && id && !seenStartedSessionIdsRef.current.has(id)) {
+          newlyStartedTables.push(updated);
+        }
         return updated;
       });
 
@@ -775,6 +815,29 @@ export function ManagerBoard({
         },
         nextTables
       );
+
+      for (const startedTbl of newlyStartedTables) {
+        const s = startedTbl.activeSession;
+        if (!s) continue;
+        seenStartedSessionIdsRef.current.add(s.id);
+        const modeLabel = s.mode === "pool" ? "Pool" : "Snooker";
+        const rateText =
+          s.billingType === "frame"
+            ? `NPR ${formatCompactNprAmount(s.ratePerFramePaisa)}/frame`
+            : `NPR ${formatCompactNprAmount(s.ratePerMinutePaisa)}/min`;
+        const startMsg = `${startedTbl.name} (${modeLabel}) started • ${rateText}`;
+        if (soundOnRef.current) playSubtleChime(false);
+        pushToast(startMsg, "emerald");
+        void showLocalOsNotification({
+          title: "CuePay — Game Started",
+          body: startMsg,
+          tag: `start-${startedTbl.id}`,
+          tableId: startedTbl.id,
+          url: `/?checkoutTable=${encodeURIComponent(startedTbl.id)}`,
+          requireInteraction: false,
+          vibrate: [150, 80, 150],
+        });
+      }
 
       const nextReqIds = new Set(nextSnap.endGameRequests.map((t) => t.id));
       for (const t of nextSnap.endGameRequests) {
@@ -896,11 +959,31 @@ export function ManagerBoard({
         const parsed = JSON.parse((evt as MessageEvent).data) as {
           type: string;
           tableId?: string;
+          sessionId?: string;
           message?: string;
         };
         if (parsed.type === "table_started") {
-          if (soundOnRef.current) playSubtleChime();
-          pushToastRef.current(parsed.message || "A table just started!", "emerald");
+          if (parsed.sessionId && seenStartedSessionIdsRef.current.has(parsed.sessionId)) {
+            if (!firestoreActive) void loadOverviewRef.current();
+            return;
+          }
+          if (parsed.sessionId) {
+            seenStartedSessionIdsRef.current.add(parsed.sessionId);
+          }
+          if (soundOnRef.current) playSubtleChime(false);
+          const startMsg = parsed.message || "A table just started!";
+          pushToastRef.current(startMsg, "emerald");
+          if (parsed.tableId) {
+            void showLocalOsNotification({
+              title: "CuePay — Game Started",
+              body: startMsg,
+              tag: `start-${parsed.tableId}`,
+              tableId: parsed.tableId,
+              url: `/?checkoutTable=${encodeURIComponent(parsed.tableId)}`,
+              requireInteraction: false,
+              vibrate: [150, 80, 150],
+            });
+          }
           if (!firestoreActive) void loadOverviewRef.current();
           return;
         } else if (parsed.type === "end_game_requested") {
@@ -994,6 +1077,25 @@ export function ManagerBoard({
       inFlightTableIdsRef.current.add(table.id);
       commitDashboardSnapshot(optimisticSnap);
 
+      // Immediate foreground chime & toast on Start Game
+      const startModeLabel = table.mode === "pool" ? "Pool" : "Snooker";
+      const startRateLabel =
+        billingType === "frame"
+          ? `NPR ${formatCompactNprAmount(table.effectiveRatePerFramePaisa ?? DEFAULT_POOL_RATE_PER_FRAME_PAISA)}/frame`
+          : `NPR ${formatCompactNprAmount(table.effectiveRatePerMinutePaisa)}/min`;
+      const startMsg = `${table.name} (${startModeLabel}) started • ${startRateLabel}`;
+      if (soundOnRef.current) playSubtleChime(false);
+      pushToast(startMsg, "emerald");
+      void showLocalOsNotification({
+        title: "CuePay — Game Started",
+        body: startMsg,
+        tag: `start-${table.id}`,
+        tableId: table.id,
+        url: `/?checkoutTable=${encodeURIComponent(table.id)}`,
+        requireInteraction: false,
+        vibrate: [150, 80, 150],
+      });
+
       if (typeof navigator !== "undefined" && !navigator.onLine && account.clubId) {
         const q = enqueueOfflineMutation(account.clubId, {
           type: "start_session",
@@ -1020,6 +1122,9 @@ export function ManagerBoard({
           commitDashboardSnapshot(prev);
           pushToast(json.error || "Could not start table", "rose");
           return;
+        }
+        if (json.session?.id) {
+          seenStartedSessionIdsRef.current.add(String(json.session.id));
         }
         setData((curr) => {
           if (!curr) return curr;
@@ -1755,7 +1860,7 @@ export function ManagerBoard({
     setNotifBusy(true);
     try {
       const res = await enableDevicePushNotifications();
-      setNotifEnabled(res.permission === "granted");
+      setNotifEnabled(res.permission === "granted" && res.subscribed);
       pushToast(res.message, res.ok ? "emerald" : "amber");
     } finally {
       setNotifBusy(false);

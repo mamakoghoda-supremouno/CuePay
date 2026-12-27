@@ -92,12 +92,21 @@ function buildDraftsFromTables(tableList: LiveTableCardData[]): TableDraftRow[] 
     .sort((a, b) => a.tableNumber - b.tableNumber)
     .map((t) => {
       const mode: TableMode = t.mode === "pool" ? "pool" : "snooker";
+      const billingType = resolveTableBillingType({
+        mode,
+        customRatePerMinutePaisa: t.customRatePerMinutePaisa,
+        customRatePerFramePaisa: t.customRatePerFramePaisa,
+      });
       const minStr =
-        t.customRatePerMinutePaisa !== null && t.customRatePerMinutePaisa > 0
+        billingType === "minute" &&
+        t.customRatePerMinutePaisa !== null &&
+        t.customRatePerMinutePaisa > 0
           ? formatRateInput(paisaToRupees(t.customRatePerMinutePaisa))
           : "";
       const frameStr =
-        t.customRatePerFramePaisa !== null && t.customRatePerFramePaisa > 0
+        billingType === "frame" &&
+        t.customRatePerFramePaisa !== null &&
+        t.customRatePerFramePaisa > 0
           ? formatRateInput(paisaToRupees(t.customRatePerFramePaisa))
           : "";
       return {
@@ -128,12 +137,21 @@ function mergeTablesIntoDrafts(
       const prev = prevById.get(t.id);
       const shouldClear = clearedIds === "all" || (clearedIds ? clearedIds.has(t.id) : false);
       const serverMode: TableMode = t.mode === "pool" ? "pool" : "snooker";
+      const serverBilling = resolveTableBillingType({
+        mode: serverMode,
+        customRatePerMinutePaisa: t.customRatePerMinutePaisa,
+        customRatePerFramePaisa: t.customRatePerFramePaisa,
+      });
       const serverMinStr =
-        t.customRatePerMinutePaisa !== null && t.customRatePerMinutePaisa > 0
+        serverBilling === "minute" &&
+        t.customRatePerMinutePaisa !== null &&
+        t.customRatePerMinutePaisa > 0
           ? formatRateInput(paisaToRupees(t.customRatePerMinutePaisa))
           : "";
       const serverFrameStr =
-        t.customRatePerFramePaisa !== null && t.customRatePerFramePaisa > 0
+        serverBilling === "frame" &&
+        t.customRatePerFramePaisa !== null &&
+        t.customRatePerFramePaisa > 0
           ? formatRateInput(paisaToRupees(t.customRatePerFramePaisa))
           : "";
 
@@ -471,20 +489,50 @@ export const VaultDrawer = React.memo(function VaultDrawer({
     );
   }
 
-  function handleTableModeSelect(tableId: string, nextMode: TableMode) {
+  function handleTableModeSelect(tableId: string, tableNumber: number, nextMode: TableMode) {
     setTableDrafts((prev) =>
-      prev.map((row) =>
-        row.id === tableId && row.mode !== nextMode
-          ? { ...row, mode: nextMode, dirtyMode: true }
-          : row
-      )
+      prev.map((row) => {
+        if (row.id !== tableId) return row;
+        if (nextMode === "snooker") {
+          return {
+            ...row,
+            mode: "snooker",
+            ratePerFrameStr: "",
+            dirtyMode: true,
+            dirtyFrameRate: true,
+          };
+        }
+        return {
+          ...row,
+          mode: "pool",
+          ratePerMinStr: "",
+          dirtyMode: true,
+          dirtyMinRate: true,
+        };
+      })
     );
+    // Focus default rate box for chosen table type (Snooker -> Rate / min, Pool -> Rate / frame)
+    requestAnimationFrame(() => {
+      const targetId =
+        nextMode === "pool"
+          ? `vaultTableRateFrame-${tableNumber}`
+          : `vaultTableRateMin-${tableNumber}`;
+      document.getElementById(targetId)?.focus();
+    });
   }
 
   function handleTableRateMinChange(tableId: string, val: string) {
     setTableDrafts((prev) =>
       prev.map((row) =>
-        row.id === tableId ? { ...row, ratePerMinStr: val, dirtyMinRate: true } : row
+        row.id === tableId
+          ? {
+              ...row,
+              ratePerMinStr: val,
+              ratePerFrameStr: val.trim() !== "" ? "" : row.ratePerFrameStr,
+              dirtyMinRate: true,
+              dirtyFrameRate: val.trim() !== "" ? true : row.dirtyFrameRate,
+            }
+          : row
       )
     );
   }
@@ -492,7 +540,15 @@ export const VaultDrawer = React.memo(function VaultDrawer({
   function handleTableRateFrameChange(tableId: string, val: string) {
     setTableDrafts((prev) =>
       prev.map((row) =>
-        row.id === tableId ? { ...row, ratePerFrameStr: val, dirtyFrameRate: true } : row
+        row.id === tableId
+          ? {
+              ...row,
+              ratePerFrameStr: val,
+              ratePerMinStr: val.trim() !== "" ? "" : row.ratePerMinStr,
+              dirtyFrameRate: true,
+              dirtyMinRate: val.trim() !== "" ? true : row.dirtyMinRate,
+            }
+          : row
       )
     );
   }
@@ -1060,28 +1116,57 @@ export const VaultDrawer = React.memo(function VaultDrawer({
                   <ThemeSwitcher />
                 </div>
 
-                <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3.5 text-xs space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-400">Browser Permission</span>
+                <div className="grid gap-2.5 sm:grid-cols-3">
+                  <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3 text-xs space-y-1">
+                    <div className="text-slate-400">Permission</div>
                     <span
-                      className={`font-semibold capitalize ${
+                      className={`inline-flex rounded-full border px-2 py-0.5 font-semibold capitalize ${
                         pushStatus?.permission === "granted"
-                          ? "text-emerald-300"
+                          ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
                           : pushStatus?.permission === "denied"
-                          ? "text-rose-300"
-                          : "text-amber-300"
+                          ? "border-rose-500/40 bg-rose-500/15 text-rose-300"
+                          : "border-amber-500/40 bg-amber-500/15 text-amber-300"
                       }`}
                     >
                       {pushStatus?.permission || "checking..."}
                     </span>
                   </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-400">Registered Club Devices</span>
-                    <span className="font-mono font-semibold text-white">
-                      {pushStatus?.subscriptionCount ?? 0}
+                  <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3 text-xs space-y-1">
+                    <div className="text-slate-400">Device subscribed</div>
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`inline-flex rounded-full border px-2 py-0.5 font-semibold ${
+                          pushStatus?.subscribed
+                            ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                            : "border-slate-700 bg-slate-800 text-slate-300"
+                        }`}
+                      >
+                        {pushStatus?.subscribed ? "Yes" : "No"}
+                      </span>
+                      <span className="text-[11px] text-slate-400 font-mono">
+                        ({pushStatus?.subscriptionCount ?? 0} saved)
+                      </span>
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3 text-xs space-y-1">
+                    <div className="text-slate-400">VAPID configured</div>
+                    <span
+                      className={`inline-flex rounded-full border px-2 py-0.5 font-semibold ${
+                        pushStatus?.configured
+                          ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                          : "border-rose-500/40 bg-rose-500/15 text-rose-300"
+                      }`}
+                    >
+                      {pushStatus?.configured ? "Yes" : "No"}
                     </span>
                   </div>
                 </div>
+
+                {pushStatus?.lastError && (
+                  <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+                    Push status note: {pushStatus.lastError}
+                  </div>
+                )}
 
                 <div className="flex flex-wrap gap-2.5">
                   <Button
@@ -1208,7 +1293,7 @@ export const VaultDrawer = React.memo(function VaultDrawer({
                             >
                               <button
                                 type="button"
-                                onClick={() => handleTableModeSelect(row.id, "snooker")}
+                                onClick={() => handleTableModeSelect(row.id, row.tableNumber, "snooker")}
                                 className={`rounded-md px-3 py-1 text-xs font-semibold ${
                                   row.mode === "snooker"
                                     ? "bg-emerald-500 text-slate-950"
@@ -1219,7 +1304,7 @@ export const VaultDrawer = React.memo(function VaultDrawer({
                               </button>
                               <button
                                 type="button"
-                                onClick={() => handleTableModeSelect(row.id, "pool")}
+                                onClick={() => handleTableModeSelect(row.id, row.tableNumber, "pool")}
                                 className={`rounded-md px-3 py-1 text-xs font-semibold ${
                                   row.mode === "pool"
                                     ? "bg-sky-500 text-slate-950"

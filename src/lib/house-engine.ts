@@ -3,6 +3,7 @@ import {
   calculateMenuSubtotalPaisa,
   calculatePayAsYouGoBill,
   calculatePoolFrameBill,
+  formatCompactNprAmount,
   hourlyToPerMinutePaisa,
   normalizeMenuItems,
   perMinuteToHourlyPaisa,
@@ -339,14 +340,45 @@ export async function startTableSession(params: {
     ),
   ]);
 
+  const modeLabel = updatedTable.mode === "pool" ? "Pool" : "Snooker";
+  const rateText =
+    billingType === "frame"
+      ? `NPR ${formatCompactNprAmount(effectiveRpf)}/frame`
+      : `NPR ${formatCompactNprAmount(effectiveRpm)}/min`;
+  const startMessage = `${updatedTable.name} (${modeLabel}) started • ${rateText}`;
+
   emitHouseEvent("table_started", {
     clubId: updatedTable.clubId,
     tableId: updatedTable.id,
     tableNumber: updatedTable.tableNumber,
     tableName: updatedTable.name,
     sessionId: session.id,
-    message: `${updatedTable.name} started (${session.playerCount} players)`,
+    message: startMessage,
   });
+
+  // Send real OS-level Web Push notifications to all installed manager devices for this club
+  try {
+    const pushRes = await sendClubPushNotification(updatedTable.clubId, {
+      title: "CuePay — Game Started",
+      body: startMessage,
+      tag: `start-${updatedTable.id}`,
+      tableId: updatedTable.id,
+      sessionId: session.id,
+      url: `/?checkoutTable=${encodeURIComponent(updatedTable.id)}`,
+      silent: false,
+      requireInteraction: false,
+      vibrate: [150, 80, 150],
+    });
+    if (!pushRes.configured) {
+      console.warn("[CuePay Push Start] Skipped: VAPID keys are not configured.");
+    } else if (pushRes.total === 0) {
+      console.warn(`[CuePay Push Start] No device subscriptions registered for club ${updatedTable.clubId}.`);
+    } else if (pushRes.errors.length > 0) {
+      console.error("[CuePay Push Start] Partial/failed delivery:", pushRes.errors);
+    }
+  } catch (err) {
+    console.error("[CuePay Push Start Dispatch Error]", err);
+  }
 
   return { session, table: updatedTable, sessionToken: rawToken };
 }
@@ -405,7 +437,7 @@ export async function requestEndTableSession(params: {
 
   // Send real OS-level Web Push notifications to all installed manager devices for this club
   try {
-    await sendClubPushNotification(table.clubId, {
+    const pushRes = await sendClubPushNotification(table.clubId, {
       title: "CuePay — Game Ended",
       body: `${table.name} (${modeLabel}) requested checkout • Bill: ${billLabel}`,
       tag: table.id,
@@ -413,7 +445,16 @@ export async function requestEndTableSession(params: {
       sessionId: updatedSession.id,
       url: `/?checkoutTable=${encodeURIComponent(table.id)}`,
       silent: false,
+      requireInteraction: true,
+      vibrate: [200, 100, 200],
     });
+    if (!pushRes.configured) {
+      console.warn("[CuePay Push End] Skipped: VAPID keys are not configured.");
+    } else if (pushRes.total === 0) {
+      console.warn(`[CuePay Push End] No device subscriptions registered for club ${table.clubId}.`);
+    } else if (pushRes.errors.length > 0) {
+      console.error("[CuePay Push End] Partial/failed delivery:", pushRes.errors);
+    }
   } catch (err) {
     console.error("[CuePay Push Dispatch Error]", err);
   }
@@ -837,6 +878,41 @@ function resolveCustomRatePerFramePaisa(input: {
   return undefined;
 }
 
+/**
+ * Enforces strict mutual exclusivity between Rate / min and Rate / frame:
+ * Never store both active (> 0) rates on the same table at the same time.
+ */
+function enforceMutuallyExclusiveRates(params: {
+  mode: TableMode;
+  resolvedRateMin: number | null | undefined;
+  resolvedRateFrame: number | null | undefined;
+}): {
+  customRatePerMinutePaisa: number | null | undefined;
+  customRatePerFramePaisa: number | null | undefined;
+} {
+  let minPaisa = params.resolvedRateMin;
+  let framePaisa = params.resolvedRateFrame;
+  const hasMin = typeof minPaisa === "number" && minPaisa > 0;
+  const hasFrame = typeof framePaisa === "number" && framePaisa > 0;
+
+  if (hasMin && hasFrame) {
+    if (params.mode === "pool") {
+      minPaisa = null;
+    } else {
+      framePaisa = null;
+    }
+  } else if (hasMin) {
+    framePaisa = null;
+  } else if (hasFrame) {
+    minPaisa = null;
+  }
+
+  return {
+    customRatePerMinutePaisa: minPaisa,
+    customRatePerFramePaisa: framePaisa,
+  };
+}
+
 export async function updateVaultSettings(
   clubId: string,
   input: {
@@ -939,12 +1015,17 @@ export async function updateVaultSettings(
         }
         if (!input.applyDefaultRateToAll) {
           const resolvedRate = resolveCustomRatePaisa(item);
-          if (resolvedRate !== undefined) {
-            prev.customRate = resolvedRate;
-          }
           const resolvedFrameRate = resolveCustomRatePerFramePaisa(item);
-          if (resolvedFrameRate !== undefined) {
-            prev.customFrameRate = resolvedFrameRate;
+          const exclusive = enforceMutuallyExclusiveRates({
+            mode: prev.mode ?? target.mode,
+            resolvedRateMin: resolvedRate,
+            resolvedRateFrame: resolvedFrameRate,
+          });
+          if (exclusive.customRatePerMinutePaisa !== undefined) {
+            prev.customRate = exclusive.customRatePerMinutePaisa;
+          }
+          if (exclusive.customRatePerFramePaisa !== undefined) {
+            prev.customFrameRate = exclusive.customRatePerFramePaisa;
           }
         }
         patchByTableId.set(target.id, prev);
@@ -983,14 +1064,19 @@ export async function updateTableConfig(
   }
   const resolvedRate = resolveCustomRatePaisa(input);
   const resolvedFrameRate = resolveCustomRatePerFramePaisa(input);
+  const exclusive = enforceMutuallyExclusiveRates({
+    mode: input.mode ?? existing.mode,
+    resolvedRateMin: resolvedRate,
+    resolvedRateFrame: resolvedFrameRate,
+  });
   const updated = await store.updateTable(
     clubId,
     existing.id,
     {
       name: input.name?.trim() || undefined,
       mode: input.mode,
-      customRatePerMinutePaisa: resolvedRate,
-      customRatePerFramePaisa: resolvedFrameRate,
+      customRatePerMinutePaisa: exclusive.customRatePerMinutePaisa,
+      customRatePerFramePaisa: exclusive.customRatePerFramePaisa,
       customQrImage: input.customQrImage,
     },
     undefined,
@@ -1038,13 +1124,18 @@ export async function updateTablesBatchConfig(
     }
     const resolvedRate = resolveCustomRatePaisa(item);
     const resolvedFrameRate = resolveCustomRatePerFramePaisa(item);
+    const exclusive = enforceMutuallyExclusiveRates({
+      mode: item.mode ?? existing.mode,
+      resolvedRateMin: resolvedRate,
+      resolvedRateFrame: resolvedFrameRate,
+    });
     entries.push({
       tableId: existing.id,
       patch: {
         name: item.name?.trim() || undefined,
         mode: item.mode,
-        customRatePerMinutePaisa: resolvedRate,
-        customRatePerFramePaisa: resolvedFrameRate,
+        customRatePerMinutePaisa: exclusive.customRatePerMinutePaisa,
+        customRatePerFramePaisa: exclusive.customRatePerFramePaisa,
         customQrImage: item.customQrImage,
       },
       knownTable: existing,

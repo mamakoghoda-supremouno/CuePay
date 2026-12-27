@@ -15,6 +15,8 @@ export interface ClubPushPayload {
   tableId?: string;
   sessionId?: string;
   silent?: boolean;
+  requireInteraction?: boolean;
+  vibrate?: number[];
 }
 
 export function getVapidPublicKey(): string {
@@ -93,15 +95,25 @@ export async function sendClubPushNotification(
   sent: number;
   failed: number;
   removed: number;
+  errors: string[];
 }> {
   if (!ensureVapidConfigured()) {
-    return { configured: false, total: 0, sent: 0, failed: 0, removed: 0 };
+    const missing = [
+      !getVapidPublicKey() ? "NEXT_PUBLIC_VAPID_PUBLIC_KEY" : null,
+      !getVapidPrivateKey() ? "VAPID_PRIVATE_KEY" : null,
+    ]
+      .filter(Boolean)
+      .join(", ");
+    const msg = `Web Push VAPID keys missing (${missing})`;
+    console.error(`[CuePay WebPush] ${msg}`);
+    return { configured: false, total: 0, sent: 0, failed: 0, removed: 0, errors: [msg] };
   }
 
   const store = getStore();
   const subs = await store.listClubPushSubscriptions(clubId);
   if (subs.length === 0) {
-    return { configured: true, total: 0, sent: 0, failed: 0, removed: 0 };
+    console.warn(`[CuePay WebPush] No push subscriptions saved in Firestore for club ${clubId}`);
+    return { configured: true, total: 0, sent: 0, failed: 0, removed: 0, errors: [] };
   }
 
   const jsonPayload = JSON.stringify({
@@ -112,12 +124,15 @@ export async function sendClubPushNotification(
     tableId: payload.tableId || null,
     sessionId: payload.sessionId || null,
     silent: payload.silent ?? false,
+    requireInteraction: payload.requireInteraction ?? true,
+    vibrate: payload.vibrate ?? [200, 100, 200],
     sentAt: new Date().toISOString(),
   });
 
   let sent = 0;
   let failed = 0;
   let removed = 0;
+  const errors: string[] = [];
 
   await Promise.all(
     subs.map(async (sub) => {
@@ -140,6 +155,10 @@ export async function sendClubPushNotification(
           typeof err === "object" && err !== null && "statusCode" in err
             ? Number((err as { statusCode?: number }).statusCode)
             : 0;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const detail = `Push endpoint failed (HTTP ${statusCode || "ERR"}): ${errMsg}`;
+        console.error(`[CuePay WebPush] ${detail}`);
+        errors.push(detail);
         if (statusCode === 404 || statusCode === 410) {
           await store.deletePushSubscription(clubId, sub.id).catch(() => {});
           removed += 1;
@@ -154,5 +173,6 @@ export async function sendClubPushNotification(
     sent,
     failed,
     removed,
+    errors,
   };
 }

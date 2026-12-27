@@ -1,4 +1,4 @@
-const CACHE_NAME = "cuepay-shell-v3";
+const CACHE_NAME = "cuepay-shell-v4";
 const APP_SHELL_URLS = [
   "/",
   "/manifest.json",
@@ -89,6 +89,8 @@ self.addEventListener("push", (event) => {
     tableId: null,
     sessionId: null,
     silent: false,
+    requireInteraction: true,
+    vibrate: [200, 100, 200],
   };
 
   if (event.data) {
@@ -109,9 +111,9 @@ self.addEventListener("push", (event) => {
         badge: "/icons/icon-192.png",
         tag: payload.tag || payload.tableId || "cuepay-alert",
         renotify: true,
-        requireInteraction: true,
+        requireInteraction: payload.requireInteraction !== false,
         silent: Boolean(payload.silent),
-        vibrate: [200, 100, 200],
+        vibrate: Array.isArray(payload.vibrate) ? payload.vibrate : [200, 100, 200],
         data: {
           url: payload.url || "/",
           tableId: payload.tableId || null,

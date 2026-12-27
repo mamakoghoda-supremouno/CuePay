@@ -1,6 +1,6 @@
 "use client";
 
-import { playCuePayChime } from "@/lib/sound";
+import { playCuePayChime, unlockCuePayAudio } from "@/lib/sound";
 
 function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
   const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
@@ -20,6 +20,7 @@ export interface PushStatusResult {
   subscribed: boolean;
   configured: boolean;
   subscriptionCount: number;
+  lastError?: string | null;
 }
 
 export async function getDevicePushStatus(): Promise<PushStatusResult> {
@@ -30,6 +31,7 @@ export async function getDevicePushStatus(): Promise<PushStatusResult> {
       subscribed: false,
       configured: false,
       subscriptionCount: 0,
+      lastError: "Browser Notification API unavailable",
     };
   }
 
@@ -37,6 +39,7 @@ export async function getDevicePushStatus(): Promise<PushStatusResult> {
   let subscribed = false;
   let configured = false;
   let subscriptionCount = 0;
+  let lastError: string | null = null;
 
   try {
     const res = await fetch("/api/push/subscribe", { cache: "no-store" });
@@ -47,9 +50,11 @@ export async function getDevicePushStatus(): Promise<PushStatusResult> {
       };
       configured = Boolean(json.configured);
       subscriptionCount = Number(json.subscriptionCount || 0);
+    } else {
+      lastError = `Status check failed (HTTP ${res.status})`;
     }
-  } catch {
-    // ignore offline
+  } catch (err) {
+    lastError = err instanceof Error ? err.message : "Could not check push status";
   }
 
   try {
@@ -58,8 +63,9 @@ export async function getDevicePushStatus(): Promise<PushStatusResult> {
       const sub = reg ? await reg.pushManager.getSubscription() : null;
       subscribed = Boolean(sub);
     }
-  } catch {
+  } catch (err) {
     subscribed = false;
+    lastError = err instanceof Error ? err.message : "Could not inspect PushManager";
   }
 
   return {
@@ -68,6 +74,7 @@ export async function getDevicePushStatus(): Promise<PushStatusResult> {
     subscribed,
     configured,
     subscriptionCount,
+    lastError,
   };
 }
 
@@ -75,18 +82,23 @@ export async function enableDevicePushNotifications(): Promise<{
   ok: boolean;
   permission: NotificationPermission | "unsupported";
   subscribed: boolean;
+  configured: boolean;
   subscriptionCount: number;
   message: string;
+  errorDetail?: string;
 }> {
   if (typeof window === "undefined" || !("Notification" in window)) {
     return {
       ok: false,
       permission: "unsupported",
       subscribed: false,
+      configured: false,
       subscriptionCount: 0,
       message: "Notifications are not supported in this browser.",
     };
   }
+
+  unlockCuePayAudio();
 
   let permission: NotificationPermission = Notification.permission;
   if (permission === "default") {
@@ -98,6 +110,7 @@ export async function enableDevicePushNotifications(): Promise<{
       ok: false,
       permission,
       subscribed: false,
+      configured: false,
       subscriptionCount: 0,
       message:
         permission === "denied"
@@ -106,7 +119,6 @@ export async function enableDevicePushNotifications(): Promise<{
     };
   }
 
-  // Unlock chime audio on this user gesture
   playCuePayChime(false);
 
   if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
@@ -114,8 +126,9 @@ export async function enableDevicePushNotifications(): Promise<{
       ok: true,
       permission,
       subscribed: false,
+      configured: false,
       subscriptionCount: 0,
-      message: "Browser notifications & chime enabled on this device.",
+      message: "Browser notifications & chime enabled (PushManager unavailable in this browser).",
     };
   }
 
@@ -125,36 +138,55 @@ export async function enableDevicePushNotifications(): Promise<{
       configured?: boolean;
       publicKey?: string | null;
       subscriptionCount?: number;
+      error?: string;
     };
     const publicKey = (meta.publicKey || process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY || "").trim();
+    const configured = Boolean(meta.configured && publicKey);
 
     if (!publicKey) {
+      const errMsg = "NEXT_PUBLIC_VAPID_PUBLIC_KEY is missing on the server.";
+      console.error(`[CuePay Push] ${errMsg}`);
       return {
-        ok: true,
+        ok: false,
         permission,
         subscribed: false,
+        configured: false,
         subscriptionCount: Number(meta.subscriptionCount || 0),
-        message:
-          "Browser notifications & chime enabled (set VAPID keys on the server for background push).",
+        message: "Browser alerts enabled, but server VAPID keys are missing for background push.",
+        errorDetail: errMsg,
       };
     }
 
-    const reg =
-      (await navigator.serviceWorker.getRegistration("/")) ||
-      (await navigator.serviceWorker.register("/sw.js", { scope: "/" }));
-    await navigator.serviceWorker.ready;
+    let reg = await navigator.serviceWorker.getRegistration("/");
+    if (!reg) {
+      reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+    }
+    const activeReg = await navigator.serviceWorker.ready;
+    const expectedKey = urlBase64ToUint8Array(publicKey);
 
-    let sub = await reg.pushManager.getSubscription();
+    let sub = await activeReg.pushManager.getSubscription();
+    if (sub) {
+      const existingKey = sub.options?.applicationServerKey;
+      const keysMatch =
+        existingKey &&
+        existingKey.byteLength === expectedKey.byteLength &&
+        new Uint8Array(existingKey).every((b, i) => b === expectedKey[i]);
+      if (!keysMatch) {
+        await sub.unsubscribe().catch(() => undefined);
+        sub = null;
+      }
+    }
+
     if (!sub) {
-      sub = await reg.pushManager.subscribe({
+      sub = await activeReg.pushManager.subscribe({
         userVisibleOnly: true,
-        applicationServerKey: urlBase64ToUint8Array(publicKey),
+        applicationServerKey: expectedKey,
       });
     }
 
     const subJson = sub.toJSON();
     if (!sub.endpoint || !subJson.keys?.p256dh || !subJson.keys?.auth) {
-      throw new Error("Push subscription missing encryption keys");
+      throw new Error("Browser returned an incomplete PushSubscription without p256dh/auth keys.");
     }
 
     const saveRes = await fetch("/api/push/subscribe", {
@@ -173,24 +205,28 @@ export async function enableDevicePushNotifications(): Promise<{
       error?: string;
     };
     if (!saveRes.ok) {
-      throw new Error(saveJson.error || "Could not save push subscription");
+      throw new Error(saveJson.error || `Failed to save push subscription (HTTP ${saveRes.status})`);
     }
 
     return {
       ok: true,
       permission,
       subscribed: true,
+      configured,
       subscriptionCount: Number(saveJson.subscriptionCount || 1),
-      message: "Push notifications enabled! You will receive alerts even when CuePay is in the background.",
+      message: "Push notifications enabled & saved for this device!",
     };
-  } catch {
-    // Graceful fallback when running in browsers without a push service (e.g. headless/private mode)
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    console.error("[CuePay Push Subscribe Error]", err);
     return {
-      ok: true,
+      ok: false,
       permission,
       subscribed: false,
+      configured: Boolean(process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY),
       subscriptionCount: 0,
-      message: "Device notification permission & chime enabled (OS notifications active on this browser).",
+      message: `Permission granted & chime active, but background Web Push subscription failed: ${detail}`,
+      errorDetail: detail,
     };
   }
 }
@@ -201,6 +237,8 @@ export async function showLocalOsNotification(params: {
   tag?: string;
   url?: string;
   tableId?: string;
+  requireInteraction?: boolean;
+  vibrate?: number[];
 }): Promise<boolean> {
   if (typeof window === "undefined" || !("Notification" in window)) return false;
   if (Notification.permission !== "granted") return false;
@@ -211,9 +249,9 @@ export async function showLocalOsNotification(params: {
     badge: "/icons/icon-192.png",
     tag: params.tag || "cuepay-alert",
     renotify: true,
-    requireInteraction: true,
+    requireInteraction: params.requireInteraction ?? true,
     silent: false,
-    vibrate: [200, 100, 200],
+    vibrate: params.vibrate ?? [200, 100, 200],
     data: {
       url: params.url || "/",
       tableId: params.tableId || null,
@@ -243,7 +281,9 @@ export async function showLocalOsNotification(params: {
 export async function triggerTestNotificationAndSound(clubName?: string): Promise<{
   ok: boolean;
   message: string;
+  diagnostic?: string | null;
 }> {
+  unlockCuePayAudio();
   playCuePayChime(true);
 
   let permission: NotificationPermission | "unsupported" =
@@ -257,14 +297,24 @@ export async function triggerTestNotificationAndSound(clubName?: string): Promis
   }
 
   let serverSent = 0;
+  let serverDiagnostic: string | null = null;
   try {
     const res = await fetch("/api/push/test", { method: "POST" });
-    if (res.ok) {
-      const json = (await res.json()) as { sent?: number };
+    const json = (await res.json().catch(() => ({}))) as {
+      sent?: number;
+      diagnostic?: string | null;
+      error?: string;
+    };
+    if (!res.ok) {
+      serverDiagnostic = json.error || `Server test push failed (HTTP ${res.status})`;
+      console.error("[CuePay Test Push Error]", serverDiagnostic);
+    } else {
       serverSent = Number(json.sent || 0);
+      serverDiagnostic = json.diagnostic ?? null;
     }
-  } catch {
-    // ignore network error; still test local OS notification
+  } catch (err) {
+    serverDiagnostic = err instanceof Error ? err.message : "Network error calling /api/push/test";
+    console.error("[CuePay Test Push Network Error]", err);
   }
 
   let shownLocally = false;
@@ -274,26 +324,34 @@ export async function triggerTestNotificationAndSound(clubName?: string): Promis
       body: `${clubName || "CuePay"}: Chime & OS notification banner are working!`,
       tag: "cuepay-test-notification",
       url: "/",
+      requireInteraction: false,
+      vibrate: [150, 80, 150],
     });
   }
 
   if (serverSent > 0) {
     return {
       ok: true,
-      message: `Chime played & push notification sent to ${serverSent} ${serverSent === 1 ? "device" : "devices"}!`,
+      message: `Chime played & real Web Push sent to ${serverSent} ${serverSent === 1 ? "device" : "devices"}!`,
+      diagnostic: serverDiagnostic,
     };
   }
   if (shownLocally) {
     return {
       ok: true,
-      message: "Chime played & OS notification triggered on this device!",
+      message: serverDiagnostic
+        ? `Chime played & local OS notification shown (${serverDiagnostic})`
+        : "Chime played & local OS notification shown on this device!",
+      diagnostic: serverDiagnostic,
     };
   }
   return {
-    ok: true,
+    ok: !serverDiagnostic,
     message:
-      permission === "denied"
+      serverDiagnostic ||
+      (permission === "denied"
         ? "Chime played! Allow browser notifications in site settings to also show OS banners."
-        : "Chime played! Click Enable Notifications to also receive OS banners.",
+        : "Chime played! Click Enable Notifications to subscribe this device."),
+    diagnostic: serverDiagnostic,
   };
 }
