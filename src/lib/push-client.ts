@@ -247,11 +247,11 @@ export async function showLocalOsNotification(params: {
     body: params.body,
     icon: "/icons/icon-192.png",
     badge: "/icons/icon-192.png",
-    tag: params.tag || "cuepay-alert",
+    tag: params.tag || `cuepay-${params.tableId || "alert"}-${Date.now()}`,
     renotify: true,
     requireInteraction: params.requireInteraction ?? true,
     silent: false,
-    vibrate: params.vibrate ?? [200, 100, 200],
+    vibrate: params.vibrate ?? [250, 100, 250, 100, 250],
     data: {
       url: params.url || "/",
       tableId: params.tableId || null,

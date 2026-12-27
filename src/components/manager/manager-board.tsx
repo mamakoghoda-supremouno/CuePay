@@ -421,11 +421,11 @@ export function ManagerBoard({
               void showLocalOsNotification({
                 title: "CuePay — Game Started",
                 body: startMsg,
-                tag: `start-${t.id}`,
+                tag: `start-${t.id}-${Date.now()}`,
                 tableId: t.id,
                 url: `/?checkoutTable=${encodeURIComponent(t.id)}`,
-                requireInteraction: false,
-                vibrate: [150, 80, 150],
+                requireInteraction: true,
+                vibrate: [250, 100, 250, 100, 250],
               });
             }
           }
@@ -437,15 +437,17 @@ export function ManagerBoard({
           if (!prevEndReqIdsRef.current.has(t.id)) {
             const modeLabel = t.mode === "pool" ? "Pool" : "Snooker";
             const billText = formatNpr(t.activeSession?.currentAmountPaisa ?? 0);
-            const alertBody = `${t.name} (${modeLabel}) requested checkout • Bill: ${billText}`;
+            const alertBody = `${t.name} (${modeLabel}) requested to end game • Bill: ${billText}`;
             if (soundOnRef.current) playSubtleChime(true);
             pushToast(alertBody, "rose");
             void showLocalOsNotification({
-              title: "CuePay — Game Ended",
+              title: "CuePay — End Game Request",
               body: alertBody,
-              tag: t.id,
+              tag: `end-${t.id}-${Date.now()}`,
               tableId: t.id,
               url: `/?checkoutTable=${encodeURIComponent(t.id)}`,
+              requireInteraction: true,
+              vibrate: [250, 100, 250, 100, 250],
             });
           }
         }
@@ -831,11 +833,11 @@ export function ManagerBoard({
         void showLocalOsNotification({
           title: "CuePay — Game Started",
           body: startMsg,
-          tag: `start-${startedTbl.id}`,
+          tag: `start-${startedTbl.id}-${Date.now()}`,
           tableId: startedTbl.id,
           url: `/?checkoutTable=${encodeURIComponent(startedTbl.id)}`,
-          requireInteraction: false,
-          vibrate: [150, 80, 150],
+          requireInteraction: true,
+          vibrate: [250, 100, 250, 100, 250],
         });
       }
 
@@ -844,15 +846,17 @@ export function ManagerBoard({
         if (!prevEndReqIdsRef.current.has(t.id)) {
           const modeLabel = t.mode === "pool" ? "Pool" : "Snooker";
           const billText = formatNpr(t.activeSession?.currentAmountPaisa ?? 0);
-          const alertBody = `${t.name} (${modeLabel}) requested checkout • Bill: ${billText}`;
+          const alertBody = `${t.name} (${modeLabel}) requested to end game • Bill: ${billText}`;
           if (soundOnRef.current) playSubtleChime(true);
           pushToast(alertBody, "rose");
           void showLocalOsNotification({
-            title: "CuePay — Game Ended",
+            title: "CuePay — End Game Request",
             body: alertBody,
-            tag: t.id,
+            tag: `end-${t.id}-${Date.now()}`,
             tableId: t.id,
             url: `/?checkoutTable=${encodeURIComponent(t.id)}`,
+            requireInteraction: true,
+            vibrate: [250, 100, 250, 100, 250],
           });
         }
       }
@@ -977,11 +981,11 @@ export function ManagerBoard({
             void showLocalOsNotification({
               title: "CuePay — Game Started",
               body: startMsg,
-              tag: `start-${parsed.tableId}`,
+              tag: `start-${parsed.tableId}-${Date.now()}`,
               tableId: parsed.tableId,
               url: `/?checkoutTable=${encodeURIComponent(parsed.tableId)}`,
-              requireInteraction: false,
-              vibrate: [150, 80, 150],
+              requireInteraction: true,
+              vibrate: [250, 100, 250, 100, 250],
             });
           }
           if (!firestoreActive) void loadOverviewRef.current();
@@ -1089,11 +1093,11 @@ export function ManagerBoard({
       void showLocalOsNotification({
         title: "CuePay — Game Started",
         body: startMsg,
-        tag: `start-${table.id}`,
+        tag: `start-${table.id}-${Date.now()}`,
         tableId: table.id,
         url: `/?checkoutTable=${encodeURIComponent(table.id)}`,
-        requireInteraction: false,
-        vibrate: [150, 80, 150],
+        requireInteraction: true,
+        vibrate: [250, 100, 250, 100, 250],
       });
 
       if (typeof navigator !== "undefined" && !navigator.onLine && account.clubId) {

@@ -119,13 +119,13 @@ export async function sendClubPushNotification(
   const jsonPayload = JSON.stringify({
     title: payload.title,
     body: payload.body,
-    tag: payload.tag || "cuepay-alert",
+    tag: payload.tag || `cuepay-${payload.tableId || "alert"}-${Date.now()}`,
     url: payload.url || "/",
     tableId: payload.tableId || null,
     sessionId: payload.sessionId || null,
     silent: payload.silent ?? false,
     requireInteraction: payload.requireInteraction ?? true,
-    vibrate: payload.vibrate ?? [200, 100, 200],
+    vibrate: payload.vibrate ?? [250, 100, 250, 100, 250],
     sentAt: new Date().toISOString(),
   });
 
@@ -144,8 +144,12 @@ export async function sendClubPushNotification(
           },
           jsonPayload,
           {
-            TTL: 120,
+            TTL: 60,
             urgency: "high",
+            headers: {
+              Urgency: "high",
+              TTL: "60",
+            },
           }
         );
         sent += 1;

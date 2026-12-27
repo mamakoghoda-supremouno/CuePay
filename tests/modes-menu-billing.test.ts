@@ -6,6 +6,7 @@ import {
   getDashboardSnapshot,
   getLivePlayerSession,
   manageAccountSubscription,
+  requestEndTableSession,
   settleTablePayment,
   startTableSession,
   updateSessionFrames,
@@ -348,10 +349,44 @@ describe("CuePay Snooker/Pool Modes, Frame Billing & Menu Billing", () => {
 
     // Exercise web-push VAPID initialization safely when no subscriptions remain
     const dispatchRes = await sendClubPushNotification(clubId, {
-      title: "CuePay — Game Ended",
-      body: "Table 2 (Pool) requested checkout • Bill: Rs. 100",
+      title: "CuePay — End Game Request",
+      body: "Table 2 (Pool) requested to end game • Bill: Rs. 100",
     });
     expect(dispatchRes.total).toBe(0);
     expect(dispatchRes.sent).toBe(0);
+  });
+
+  it("keeps player End Game requests manually controlled by manager without closing or settling the table", async () => {
+    const { clubId, t0 } = await createApprovedClub();
+    await updateTableConfig(clubId, {
+      tableId: "table-1",
+      name: "Snooker Table 1",
+      mode: "snooker",
+      ratePerMin: 10,
+    });
+
+    const started = await startTableSession({
+      clubId,
+      tableId: "table-1",
+      serverNow: t0,
+    });
+
+    // Player requests End Game at +5 min
+    const t5 = new Date(t0.getTime() + 5 * 60_000);
+    const reqRes = await requestEndTableSession({
+      sessionId: started.session.id,
+      serverNow: t5,
+    });
+
+    // Must remain active with endRequestedAt set — NEVER auto-ended or settled
+    expect(reqRes.session.status).toBe("active");
+    expect(reqRes.session.endRequestedAt).toBe(t5.toISOString());
+    expect(reqRes.session.endedAt).toBeNull();
+    expect(reqRes.table.status).toBe("active");
+
+    const dash = await getDashboardSnapshot(clubId, t5);
+    expect(dash.endGameRequests).toHaveLength(1);
+    expect(dash.endGameRequests[0].id).toBe(started.table.id);
+    expect(dash.queuedBills).toHaveLength(0);
   });
 });

@@ -13,12 +13,12 @@ export async function POST() {
     const clubLabel = club?.clubName || "CuePay";
     const result = await sendClubPushNotification(clubId, {
       title: "CuePay — Test Notification",
-      body: `${clubLabel}: Device push alerts & sound are active on this device.`,
-      tag: "cuepay-test-notification",
+      body: `${clubLabel}: High-priority push alerts & sound are active on this device.`,
+      tag: `cuepay-test-${Date.now()}`,
       url: "/",
       silent: false,
-      requireInteraction: false,
-      vibrate: [150, 80, 150],
+      requireInteraction: true,
+      vibrate: [250, 100, 250, 100, 250],
     });
 
     let diagnostic: string | null = null;

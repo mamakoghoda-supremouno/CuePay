@@ -1,4 +1,4 @@
-const CACHE_NAME = "cuepay-shell-v4";
+const CACHE_NAME = "cuepay-shell-v5";
 const APP_SHELL_URLS = [
   "/",
   "/manifest.json",
@@ -79,18 +79,18 @@ self.addEventListener("fetch", (event) => {
   }
 });
 
-// Real OS-Level Push Notifications (fires even when app is in background or screen is off)
+// Real High-Priority Heads-Up OS Push Notifications (fires even when app is in background or screen is off)
 self.addEventListener("push", (event) => {
   let payload = {
-    title: "CuePay — Game Ended",
-    body: "A table requested checkout.",
-    tag: "cuepay-alert",
+    title: "CuePay — End Game Request",
+    body: "A table requested to end game.",
+    tag: "",
     url: "/",
     tableId: null,
     sessionId: null,
     silent: false,
     requireInteraction: true,
-    vibrate: [200, 100, 200],
+    vibrate: [250, 100, 250, 100, 250],
   };
 
   if (event.data) {
@@ -103,17 +103,19 @@ self.addEventListener("push", (event) => {
     }
   }
 
+  const uniqueTag = payload.tag || `cuepay-${payload.tableId || "alert"}-${Date.now()}`;
+
   event.waitUntil(
     Promise.all([
       self.registration.showNotification(payload.title, {
         body: payload.body,
         icon: "/icons/icon-192.png",
         badge: "/icons/icon-192.png",
-        tag: payload.tag || payload.tableId || "cuepay-alert",
+        tag: uniqueTag,
         renotify: true,
-        requireInteraction: payload.requireInteraction !== false,
-        silent: Boolean(payload.silent),
-        vibrate: Array.isArray(payload.vibrate) ? payload.vibrate : [200, 100, 200],
+        requireInteraction: true,
+        silent: false,
+        vibrate: Array.isArray(payload.vibrate) ? payload.vibrate : [250, 100, 250, 100, 250],
         data: {
           url: payload.url || "/",
           tableId: payload.tableId || null,

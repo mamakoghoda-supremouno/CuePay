@@ -71,9 +71,13 @@ export function installAudioUnlockListener(): () => void {
     unlockCuePayAudio();
   };
   window.addEventListener("pointerdown", onFirstGesture, { once: true, passive: true });
+  window.addEventListener("touchstart", onFirstGesture, { once: true, passive: true });
+  window.addEventListener("click", onFirstGesture, { once: true, passive: true });
   window.addEventListener("keydown", onFirstGesture, { once: true, passive: true });
   return () => {
     window.removeEventListener("pointerdown", onFirstGesture);
+    window.removeEventListener("touchstart", onFirstGesture);
+    window.removeEventListener("click", onFirstGesture);
     window.removeEventListener("keydown", onFirstGesture);
     unlockListenerInstalled = false;
   };

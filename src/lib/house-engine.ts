@@ -356,18 +356,18 @@ export async function startTableSession(params: {
     message: startMessage,
   });
 
-  // Send real OS-level Web Push notifications to all installed manager devices for this club
+  // Send real high-priority OS-level Web Push notifications to all installed manager devices for this club
   try {
     const pushRes = await sendClubPushNotification(updatedTable.clubId, {
       title: "CuePay — Game Started",
       body: startMessage,
-      tag: `start-${updatedTable.id}`,
+      tag: `start-${updatedTable.id}-${Date.now()}`,
       tableId: updatedTable.id,
       sessionId: session.id,
       url: `/?checkoutTable=${encodeURIComponent(updatedTable.id)}`,
       silent: false,
-      requireInteraction: false,
-      vibrate: [150, 80, 150],
+      requireInteraction: true,
+      vibrate: [250, 100, 250, 100, 250],
     });
     if (!pushRes.configured) {
       console.warn("[CuePay Push Start] Skipped: VAPID keys are not configured.");
@@ -426,27 +426,29 @@ export async function requestEndTableSession(params: {
   const modeLabel = updatedSession.mode === "pool" ? "Pool" : "Snooker";
   const billLabel = formatNpr(charges.totalPaisa);
 
+  const endRequestBody = `${table.name} (${modeLabel}) requested to end game • Bill: ${billLabel}`;
+
   emitHouseEvent("end_game_requested", {
     clubId: table.clubId,
     tableId: table.id,
     tableNumber: table.tableNumber,
     tableName: table.name,
     sessionId: updatedSession.id,
-    message: `${table.name} (${modeLabel}) requested checkout • Bill: ${billLabel}`,
+    message: endRequestBody,
   });
 
-  // Send real OS-level Web Push notifications to all installed manager devices for this club
+  // Send real high-priority OS-level Web Push notifications to all installed manager devices for this club
   try {
     const pushRes = await sendClubPushNotification(table.clubId, {
-      title: "CuePay — Game Ended",
-      body: `${table.name} (${modeLabel}) requested checkout • Bill: ${billLabel}`,
-      tag: table.id,
+      title: "CuePay — End Game Request",
+      body: endRequestBody,
+      tag: `end-${table.id}-${Date.now()}`,
       tableId: table.id,
       sessionId: updatedSession.id,
       url: `/?checkoutTable=${encodeURIComponent(table.id)}`,
       silent: false,
       requireInteraction: true,
-      vibrate: [200, 100, 200],
+      vibrate: [250, 100, 250, 100, 250],
     });
     if (!pushRes.configured) {
       console.warn("[CuePay Push End] Skipped: VAPID keys are not configured.");

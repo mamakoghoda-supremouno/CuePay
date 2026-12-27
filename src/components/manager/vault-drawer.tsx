@@ -24,7 +24,7 @@ import {
 } from "lucide-react";
 import { ChangePasswordForm } from "@/components/manager/change-password-form";
 import { Button } from "@/components/ui/button";
-import { Input, Label } from "@/components/ui/input";
+import { Input, Label, Select } from "@/components/ui/input";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { ThemeSwitcher } from "@/components/theme-provider";
 import {
@@ -1273,7 +1273,7 @@ export const VaultDrawer = React.memo(function VaultDrawer({
                               : "border-slate-800 bg-slate-900/60"
                           }`}
                         >
-                          <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center justify-between gap-2">
                             <div className="flex items-center gap-2">
                               <span className="flex h-6 min-w-[1.75rem] items-center justify-center rounded-md bg-slate-800 px-1.5 font-mono text-xs font-bold text-emerald-400">
                                 #{row.tableNumber}
@@ -1284,40 +1284,10 @@ export const VaultDrawer = React.memo(function VaultDrawer({
                                 </span>
                               )}
                             </div>
-
-                            {/* Static Two-Button Table Type Choice: Snooker or Pool */}
-                            <div
-                              className="inline-flex rounded-lg border border-slate-700/80 bg-slate-950/90 p-0.5"
-                              role="group"
-                              aria-label={`Table ${row.tableNumber} Type`}
-                            >
-                              <button
-                                type="button"
-                                onClick={() => handleTableModeSelect(row.id, row.tableNumber, "snooker")}
-                                className={`rounded-md px-3 py-1 text-xs font-semibold ${
-                                  row.mode === "snooker"
-                                    ? "bg-emerald-500 text-slate-950"
-                                    : "text-slate-400 hover:text-white"
-                                }`}
-                              >
-                                Snooker
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleTableModeSelect(row.id, row.tableNumber, "pool")}
-                                className={`rounded-md px-3 py-1 text-xs font-semibold ${
-                                  row.mode === "pool"
-                                    ? "bg-sky-500 text-slate-950"
-                                    : "text-slate-400 hover:text-white"
-                                }`}
-                              >
-                                Pool
-                              </button>
-                            </div>
                           </div>
 
                           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12 sm:items-end">
-                            <div className="sm:col-span-5">
+                            <div className="sm:col-span-3">
                               <Label htmlFor={`vaultTableName-${row.tableNumber}`} className="text-[11px]">
                                 Table Name
                               </Label>
@@ -1332,7 +1302,29 @@ export const VaultDrawer = React.memo(function VaultDrawer({
                               />
                             </div>
 
-                            <div className="grid grid-cols-2 gap-2.5 sm:col-span-5">
+                            <div className="sm:col-span-3">
+                              <Label htmlFor={`vaultTableType-${row.tableNumber}`} className="text-[11px]">
+                                Table Type
+                              </Label>
+                              <Select
+                                id={`vaultTableType-${row.tableNumber}`}
+                                value={row.mode}
+                                onChange={(e) =>
+                                  handleTableModeSelect(
+                                    row.id,
+                                    row.tableNumber,
+                                    e.target.value === "pool" ? "pool" : "snooker"
+                                  )
+                                }
+                                aria-label={`Table ${row.tableNumber} Type`}
+                                className="h-10 text-sm font-medium"
+                              >
+                                <option value="snooker">Snooker</option>
+                                <option value="pool">Pool</option>
+                              </Select>
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-2.5 sm:col-span-4">
                               <div>
                                 <Label htmlFor={`vaultTableRateMin-${row.tableNumber}`} className="text-[11px]">
                                   Rate / min (NPR)
