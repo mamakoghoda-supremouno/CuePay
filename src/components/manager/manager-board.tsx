@@ -7,6 +7,7 @@ import {
   Banknote,
   Bell,
   BellRing,
+  BookOpen,
   Building2,
   CheckCircle2,
   Clock,
@@ -27,13 +28,14 @@ import {
   WifiOff,
 } from "lucide-react";
 import { BrandLogo } from "@/components/brand-logo";
-import { CheckoutReceipt } from "@/components/checkout-receipt";
+import { CheckoutReceipt, CreditCheckoutPanel } from "@/components/checkout-receipt";
 import { InstallCuePayButton } from "@/components/pwa-provider";
 import { ThemeSwitcher } from "@/components/theme-provider";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Modal } from "@/components/ui/modal";
 import { ChangePasswordForm } from "@/components/manager/change-password-form";
+import { CreditKhataDrawer } from "@/components/manager/credit-khata-drawer";
 import { MenuBillingModal } from "@/components/manager/menu-billing-modal";
 import { EndGameRequestRow, PaymentQueueRow, TableCard } from "@/components/manager/table-card";
 import { VaultDrawer, type VaultTab } from "@/components/manager/vault-drawer";
@@ -65,6 +67,7 @@ import {
 } from "@/lib/push-client";
 import { playCuePayChime } from "@/lib/sound";
 import type {
+  CreditCustomer,
   HouseAccount,
   HouseConfig,
   LiveTableCardData,
@@ -138,6 +141,7 @@ interface DashboardSnapshot {
     todayKhaltiPaisa: number;
     todayEsewaPaisa: number;
     todayBankQrPaisa: number;
+    todayCreditPaisa?: number;
     todayTotalPaisa: number;
     todaySettledCount: number;
   };
@@ -189,6 +193,8 @@ function formatPaymentMethodLabel(method: SettlementMethod): string {
       return "QR Pay";
     case "cash":
       return "Cash";
+    case "credit":
+      return "Credit / Khata";
   }
 }
 
@@ -294,6 +300,20 @@ export function ManagerBoard({
   const [vaultInitialTab, setVaultInitialTab] = useState<VaultTab>("pricing");
   const [changePwOpen, setChangePwOpen] = useState(false);
 
+  // Customer Credit / Khata Drawer & Checkout state
+  const [creditDrawerOpen, setCreditDrawerOpen] = useState(false);
+  const [creditDrawerCustomerId, setCreditDrawerCustomerId] = useState<string | null>(null);
+  const [creditCustomers, setCreditCustomers] = useState<CreditCustomer[]>([]);
+  const [creditCustomersLoading, setCreditCustomersLoading] = useState(false);
+  const [creditSummary, setCreditSummary] = useState({
+    customerCount: 0,
+    customersWithDueCount: 0,
+    totalPendingPaisa: 0,
+  });
+  const [checkoutCreditOpen, setCheckoutCreditOpen] = useState(false);
+  const [checkoutCreditBusy, setCheckoutCreditBusy] = useState(false);
+  const [checkoutCreditError, setCheckoutCreditError] = useState<string | null>(null);
+
   // Standalone Quick Payment QR Modal (eSewa QR / Khalti QR / Bank QR — manual close via × only)
   const [quickQrMethod, setQuickQrMethod] = useState<PaymentQrMethod | null>(null);
 
@@ -304,6 +324,7 @@ export function ManagerBoard({
   const [settleModal, setSettleModal] = useState<{
     table: LiveTableCardData;
     settledMethod: SettlementMethod | null;
+    settledCreditCustomer?: { id: string; name: string } | null;
   } | null>(null);
   const [selectedQrMethod, setSelectedQrMethod] = useState<PaymentQrMethod>("esewa");
   const settleModalRef = useRef(settleModal);
@@ -343,6 +364,10 @@ export function ManagerBoard({
 
   const closeAllOverlays = useCallback(() => {
     setVaultOpen(false);
+    setCreditDrawerOpen(false);
+    setCreditDrawerCustomerId(null);
+    setCheckoutCreditOpen(false);
+    setCheckoutCreditError(null);
     setChangePwOpen(false);
     setQuickQrMethod(null);
     setMenuModalTableId(null);
@@ -351,6 +376,34 @@ export function ManagerBoard({
     setQrModalTable(null);
     setHistoryOpen(false);
   }, []);
+
+  const loadCreditCustomers = useCallback(async () => {
+    setCreditCustomersLoading(true);
+    try {
+      const res = await fetch("/api/credits", { cache: "no-store" });
+      if (!res.ok) return;
+      const json = (await res.json()) as {
+        customers?: CreditCustomer[];
+        summary?: {
+          customerCount: number;
+          customersWithDueCount: number;
+          totalPendingPaisa: number;
+        };
+      };
+      setCreditCustomers(json.customers || []);
+      if (json.summary) {
+        setCreditSummary(json.summary);
+      }
+    } catch {
+      // ignore transient network errors
+    } finally {
+      setCreditCustomersLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadCreditCustomers();
+  }, [loadCreditCustomers]);
 
   // Persist latest snapshot locally for instant offline resilience after one-time verification
   const commitDashboardSnapshot = useCallback(
@@ -373,7 +426,9 @@ export function ManagerBoard({
   const openSettleForTable = useCallback(
     (table: LiveTableCardData) => {
       setSelectedQrMethod(pickDefaultQrMethod(dataRef.current?.config));
-      setSettleModal({ table, settledMethod: null });
+      setCheckoutCreditOpen(false);
+      setCheckoutCreditError(null);
+      setSettleModal({ table, settledMethod: null, settledCreditCustomer: null });
     },
     [pickDefaultQrMethod]
   );
@@ -747,6 +802,7 @@ export function ManagerBoard({
       let todayKhaltiPaisa = 0;
       let todayBankQrPaisa = 0;
       let todayQrPaisa = 0;
+      let todayCreditPaisa = 0;
 
       paidToday.sort((a, b) => String(b.paidAt || "").localeCompare(String(a.paidAt || "")));
 
@@ -755,6 +811,8 @@ export function ManagerBoard({
         const method = String(d.paymentMethod || "cash") as SettlementMethod;
         if (method === "cash") {
           todayCashPaisa += amt;
+        } else if (method === "credit") {
+          todayCreditPaisa += amt;
         } else {
           todayQrPaisa += amt;
           if (method === "esewa") todayEsewaPaisa += amt;
@@ -810,6 +868,7 @@ export function ManagerBoard({
             todayEsewaPaisa,
             todayKhaltiPaisa,
             todayBankQrPaisa,
+            todayCreditPaisa,
             todayTotalPaisa: todayCashPaisa + todayQrPaisa,
             todaySettledCount: paidToday.length,
           },
@@ -894,6 +953,8 @@ export function ManagerBoard({
   pushToastRef.current = pushToast;
   const closeAllOverlaysRef = useRef(closeAllOverlays);
   closeAllOverlaysRef.current = closeAllOverlays;
+  const loadCreditCustomersRef = useRef(loadCreditCustomers);
+  loadCreditCustomersRef.current = loadCreditCustomers;
 
   // Subscribes STRICTLY ONCE per clubId — never unsubscribes/resubscribes on UI state changes!
   useEffect(() => {
@@ -1005,6 +1066,9 @@ export function ManagerBoard({
         } else if (parsed.type === "payment_settled") {
           pushToastRef.current(parsed.message || "Payment confirmed!", "emerald");
           if (!firestoreActive) void loadOverviewRef.current();
+          return;
+        } else if (parsed.type === "credit_updated") {
+          void loadCreditCustomersRef.current();
           return;
         } else if (parsed.type === "vault_updated" || parsed.type === "table_updated") {
           void loadOverviewRef.current();
@@ -1399,7 +1463,14 @@ export function ManagerBoard({
    * modal transitions smoothly to "Payment Confirmed" and waits for manual × / Done close)
    */
   const handleSettle = useCallback(
-    async (method: SettlementMethod) => {
+    async (
+      method: SettlementMethod,
+      creditPayload?: {
+        creditCustomerId?: string;
+        newCustomerName?: string;
+        newCustomerPhone?: string | null;
+      }
+    ) => {
       const prev = dataRef.current;
       const modalSnap = settleModalRef.current;
       const target = modalSnap?.table;
@@ -1408,7 +1479,13 @@ export function ManagerBoard({
       const sessionId = target.activeSession.id;
       const amountPaisa = target.activeSession.currentAmountPaisa;
       const isCash = method === "cash";
+      const isCredit = method === "credit";
       const paidAtIso = new Date(getSyncedNow()).toISOString();
+
+      if (isCredit) {
+        setCheckoutCreditBusy(true);
+        setCheckoutCreditError(null);
+      }
 
       const nextTables = prev.tables.map((t) =>
         t.id === target.id
@@ -1445,20 +1522,23 @@ export function ManagerBoard({
       const optimisticSnap = recomputeSnapshotDerived(prev, nextTables);
       optimisticSnap.stats = {
         ...optimisticSnap.stats,
-        todayTotalPaisa: optimisticSnap.stats.todayTotalPaisa + amountPaisa,
+        todayTotalPaisa: optimisticSnap.stats.todayTotalPaisa + (isCredit ? 0 : amountPaisa),
         todaySettledCount: optimisticSnap.stats.todaySettledCount + 1,
         todayCashPaisa: optimisticSnap.stats.todayCashPaisa + (isCash ? amountPaisa : 0),
-        todayQrPaisa: optimisticSnap.stats.todayQrPaisa + (isCash ? 0 : amountPaisa),
+        todayQrPaisa: optimisticSnap.stats.todayQrPaisa + (isCash || isCredit ? 0 : amountPaisa),
         todayEsewaPaisa: optimisticSnap.stats.todayEsewaPaisa + (method === "esewa" ? amountPaisa : 0),
         todayKhaltiPaisa: optimisticSnap.stats.todayKhaltiPaisa + (method === "khalti" ? amountPaisa : 0),
         todayBankQrPaisa:
           optimisticSnap.stats.todayBankQrPaisa + (method === "bank_qr" || method === "qr" ? amountPaisa : 0),
+        todayCreditPaisa: (optimisticSnap.stats.todayCreditPaisa ?? 0) + (isCredit ? amountPaisa : 0),
       };
       optimisticSnap.recentSettled = [optimisticSettledRecord, ...prev.recentSettled].slice(0, 30);
 
       inFlightTableIdsRef.current.add(target.id);
-      commitDashboardSnapshot(optimisticSnap);
-      setSettleModal({ table: target, settledMethod: method });
+      if (!isCredit) {
+        commitDashboardSnapshot(optimisticSnap);
+        setSettleModal({ table: target, settledMethod: method, settledCreditCustomer: null });
+      }
 
       if (
         ((typeof navigator !== "undefined" && !navigator.onLine) || sessionId.startsWith("opt_")) &&
@@ -1469,9 +1549,27 @@ export function ManagerBoard({
           tableId: target.id,
           sessionId,
           method,
+          ...(creditPayload?.creditCustomerId ? { creditCustomerId: creditPayload.creditCustomerId } : {}),
+          ...(creditPayload?.newCustomerName ? { newCustomerName: creditPayload.newCustomerName } : {}),
+          ...(creditPayload?.newCustomerPhone !== undefined
+            ? { newCustomerPhone: creditPayload.newCustomerPhone }
+            : {}),
         });
         setOfflineQueueCount(q.length);
         setIsOnline(false);
+        if (isCredit) {
+          commitDashboardSnapshot(optimisticSnap);
+          setCheckoutCreditOpen(false);
+          setCheckoutCreditBusy(false);
+          setSettleModal({
+            table: target,
+            settledMethod: "credit",
+            settledCreditCustomer: {
+              id: creditPayload?.creditCustomerId || "",
+              name: creditPayload?.newCustomerName || "Customer",
+            },
+          });
+        }
         inFlightTableIdsRef.current.delete(target.id);
         return;
       }
@@ -1482,14 +1580,38 @@ export function ManagerBoard({
         const res = await fetch(`/api/sessions/${sessionId}/settle`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ method }),
+          body: JSON.stringify({
+            method,
+            ...(creditPayload?.creditCustomerId ? { creditCustomerId: creditPayload.creditCustomerId } : {}),
+            ...(creditPayload?.newCustomerName ? { newCustomerName: creditPayload.newCustomerName } : {}),
+            ...(creditPayload?.newCustomerPhone !== undefined
+              ? { newCustomerPhone: creditPayload.newCustomerPhone }
+              : {}),
+          }),
         });
         const json = await res.json();
         if (!res.ok) {
-          commitDashboardSnapshot(prev);
-          setSettleModal({ table: target, settledMethod: null });
+          if (isCredit) {
+            setCheckoutCreditError(json.error || "Could not save to Credit / Khata");
+          } else {
+            commitDashboardSnapshot(prev);
+            setSettleModal({ table: target, settledMethod: null, settledCreditCustomer: null });
+          }
           pushToast(json.error || "Could not confirm payment", "rose");
           return;
+        }
+        if (isCredit) {
+          const savedCustomer = json.creditCustomer as CreditCustomer | undefined;
+          commitDashboardSnapshot(optimisticSnap);
+          setCheckoutCreditOpen(false);
+          setSettleModal({
+            table: target,
+            settledMethod: "credit",
+            settledCreditCustomer: savedCustomer
+              ? { id: savedCustomer.id, name: savedCustomer.name }
+              : null,
+          });
+          void loadCreditCustomers();
         }
         if (!isFirebaseConfigured()) {
           void loadOverview();
@@ -1502,20 +1624,50 @@ export function ManagerBoard({
             tableId: target.id,
             sessionId,
             method,
+            ...(creditPayload?.creditCustomerId ? { creditCustomerId: creditPayload.creditCustomerId } : {}),
+            ...(creditPayload?.newCustomerName ? { newCustomerName: creditPayload.newCustomerName } : {}),
+            ...(creditPayload?.newCustomerPhone !== undefined
+              ? { newCustomerPhone: creditPayload.newCustomerPhone }
+              : {}),
           });
           setOfflineQueueCount(q.length);
+          if (isCredit) {
+            commitDashboardSnapshot(optimisticSnap);
+            setCheckoutCreditOpen(false);
+            setSettleModal({
+              table: target,
+              settledMethod: "credit",
+              settledCreditCustomer: {
+                id: creditPayload?.creditCustomerId || "",
+                name: creditPayload?.newCustomerName || "Customer",
+              },
+            });
+          }
           pushToast("Offline — payment saved on this device until internet returns.", "amber");
         } else {
-          commitDashboardSnapshot(prev);
-          setSettleModal({ table: target, settledMethod: null });
+          if (isCredit) {
+            setCheckoutCreditError("Network error saving to Credit / Khata");
+          } else {
+            commitDashboardSnapshot(prev);
+            setSettleModal({ table: target, settledMethod: null, settledCreditCustomer: null });
+          }
           pushToast("Network error settling payment", "rose");
         }
       } finally {
+        if (isCredit) setCheckoutCreditBusy(false);
         inFlightTableIdsRef.current.delete(target.id);
         setPendingSyncCount((c) => Math.max(0, c - 1));
       }
     },
-    [account.clubId, account.email, account.fullName, commitDashboardSnapshot, loadOverview, pushToast]
+    [
+      account.clubId,
+      account.email,
+      account.fullName,
+      commitDashboardSnapshot,
+      loadCreditCustomers,
+      loadOverview,
+      pushToast,
+    ]
   );
 
   /**
@@ -1905,9 +2057,7 @@ export function ManagerBoard({
 
   const trialStatusText =
     account.subscriptionTier === "trial"
-      ? account.hoursRemaining <= 1
-        ? "Free Trial — < 1 hour left"
-        : `Free Trial — ${account.hoursRemaining} hours left`
+      ? `Free Trial — ${account.daysRemaining} ${account.daysRemaining === 1 ? "day" : "days"} left`
       : account.subscriptionExpiresAt
       ? `Paid Plan — ${account.daysRemaining} ${account.daysRemaining === 1 ? "day" : "days"} left`
       : null;
@@ -2052,6 +2202,28 @@ export function ManagerBoard({
               >
                 <KeyRound className="h-4 w-4 text-slate-300" />
                 <span className="hidden lg:inline">Password</span>
+              </Button>
+            )}
+
+            {/* Right-Side Credit / Khata Button */}
+            {!tvMode && (
+              <Button
+                size="sm"
+                variant="secondary"
+                className="border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
+                onClick={() => {
+                  setCreditDrawerCustomerId(null);
+                  setCreditDrawerOpen(true);
+                }}
+                title="Open Customer Credit / Khata Ledger"
+              >
+                <BookOpen className="h-4 w-4 text-amber-300" />
+                <span>Credit / Khata</span>
+                {creditSummary.totalPendingPaisa > 0 && (
+                  <span className="ml-0.5 rounded-full bg-amber-500/25 px-1.5 py-0.5 text-[10px] font-bold font-mono text-amber-200 tabular-nums">
+                    {formatNpr(creditSummary.totalPendingPaisa)}
+                  </span>
+                )}
               </Button>
             )}
 
@@ -2308,6 +2480,18 @@ export function ManagerBoard({
         onSaveMenuItems={handleSaveMenuItems}
       />
 
+      {/* Customer Credit / Khata Slide-Over Drawer (Manual Close Only via ×) */}
+      <CreditKhataDrawer
+        open={creditDrawerOpen}
+        clubName={data.config.clubName}
+        initialCustomerId={creditDrawerCustomerId}
+        onClose={() => {
+          setCreditDrawerOpen(false);
+          setCreditDrawerCustomerId(null);
+        }}
+        onSummaryChange={setCreditSummary}
+      />
+
       {/* Manager's Vault Drawer (No PIN Lock Inside, Manual Close Only via ×) */}
       <VaultDrawer
         open={vaultOpen}
@@ -2383,16 +2567,51 @@ export function ManagerBoard({
               <div className="rounded-2xl border border-emerald-500/45 bg-emerald-500/15 p-6 text-center space-y-3">
                 <CheckCircle2 className="h-12 w-12 text-emerald-400 mx-auto" />
                 <div className="space-y-1">
-                  <h3 className="text-lg font-bold text-white">Payment Confirmed!</h3>
+                  <h3 className="text-lg font-bold text-white">
+                    {settleModal.settledMethod === "credit"
+                      ? "Saved to Credit / Khata!"
+                      : "Payment Confirmed!"}
+                  </h3>
                   <p className="text-xs text-emerald-200">
-                    {settleModal.table.name} settled{" "}
-                    <strong>{formatNpr(settleModal.table.activeSession.currentAmountPaisa)}</strong> via{" "}
-                    <strong>{formatPaymentMethodLabel(settleModal.settledMethod)}</strong> and reset to Available.
+                    {settleModal.settledMethod === "credit" ? (
+                      <>
+                        {settleModal.table.name} itemized bill of{" "}
+                        <strong>{formatNpr(settleModal.table.activeSession.currentAmountPaisa)}</strong>{" "}
+                        was added to{" "}
+                        <strong>
+                          {settleModal.settledCreditCustomer?.name || "customer"}&apos;s Credit / Khata
+                        </strong>{" "}
+                        and reset to Available.
+                      </>
+                    ) : (
+                      <>
+                        {settleModal.table.name} settled{" "}
+                        <strong>{formatNpr(settleModal.table.activeSession.currentAmountPaisa)}</strong> via{" "}
+                        <strong>{formatPaymentMethodLabel(settleModal.settledMethod)}</strong> and reset to
+                        Available.
+                      </>
+                    )}
                   </p>
                 </div>
-                <Button className="w-full" onClick={() => setSettleModal(null)}>
-                  Done
-                </Button>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  {settleModal.settledMethod === "credit" && settleModal.settledCreditCustomer?.id && (
+                    <Button
+                      variant="secondary"
+                      className="flex-1 border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                      onClick={() => {
+                        const cid = settleModal.settledCreditCustomer?.id || null;
+                        setSettleModal(null);
+                        setCreditDrawerCustomerId(cid);
+                        setCreditDrawerOpen(true);
+                      }}
+                    >
+                      <BookOpen className="h-4 w-4" /> View in Credit / Khata
+                    </Button>
+                  )}
+                  <Button className="flex-1" onClick={() => setSettleModal(null)}>
+                    Done
+                  </Button>
+                </div>
               </div>
             ) : (
               <>
@@ -2450,28 +2669,56 @@ export function ManagerBoard({
                   />
                 </div>
 
-                {/* Explicit Payment Settlement Buttons */}
-                <div className="grid gap-2.5 sm:grid-cols-2">
-                  {selectedQrHasImage && (
+                {/* Explicit Payment Settlement Buttons (QR, Cash, Credit / Khata) */}
+                {checkoutCreditOpen ? (
+                  <CreditCheckoutPanel
+                    grandTotalPaisa={settleModal.table.activeSession.currentAmountPaisa}
+                    customers={creditCustomers}
+                    loadingCustomers={creditCustomersLoading}
+                    submitting={checkoutCreditBusy}
+                    error={checkoutCreditError}
+                    onCancel={() => {
+                      setCheckoutCreditOpen(false);
+                      setCheckoutCreditError(null);
+                    }}
+                    onConfirmCredit={(payload) => void handleSettle("credit", payload)}
+                  />
+                ) : (
+                  <div className="grid gap-2.5 sm:grid-cols-3">
+                    {selectedQrHasImage && (
+                      <Button
+                        size="lg"
+                        variant="secondary"
+                        className={`h-12 ${selectedModeMeta.confirmClass}`}
+                        onClick={() => handleSettle(selectedQrMethod)}
+                      >
+                        <CheckCircle2 className="h-4 w-4" />
+                        Paid ({selectedModeMeta.shortLabel})
+                      </Button>
+                    )}
+
+                    <Button
+                      size="lg"
+                      className={`h-12 ${!selectedQrHasImage ? "sm:col-span-2" : ""}`}
+                      onClick={() => handleSettle("cash")}
+                    >
+                      <Banknote className="h-4 w-4" /> Paid via Cash
+                    </Button>
+
                     <Button
                       size="lg"
                       variant="secondary"
-                      className={`h-12 ${selectedModeMeta.confirmClass}`}
-                      onClick={() => handleSettle(selectedQrMethod)}
+                      className="h-12 border-amber-500/45 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25 font-bold"
+                      onClick={() => {
+                        setCheckoutCreditError(null);
+                        setCheckoutCreditOpen(true);
+                        void loadCreditCustomers();
+                      }}
                     >
-                      <CheckCircle2 className="h-4 w-4" />
-                      Mark Paid ({selectedModeMeta.shortLabel})
+                      <BookOpen className="h-4 w-4 text-amber-300" /> Credit / Khata
                     </Button>
-                  )}
-
-                  <Button
-                    size="lg"
-                    className={`h-12 ${!selectedQrHasImage ? "sm:col-span-2" : ""}`}
-                    onClick={() => handleSettle("cash")}
-                  >
-                    <Banknote className="h-4 w-4" /> Paid via Cash
-                  </Button>
-                </div>
+                  </div>
+                )}
 
                 <div className="text-center text-[11px] text-slate-400 flex items-center justify-center gap-1.5">
                   <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />

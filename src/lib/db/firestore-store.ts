@@ -24,6 +24,9 @@ import { paisaToRupees, rupeesToPaisa } from "@/lib/money";
 import type {
   AccountRole,
   AccountStatus,
+  CreditCustomer,
+  CreditLedgerEntry,
+  CreditRepaymentMethod,
   HouseAccount,
   HouseConfig,
   OtpPurpose,
@@ -39,6 +42,7 @@ import type {
   AccountPatch,
   ClubPatch,
   CreateAccountInput,
+  CreditCustomerPatch,
   DataStore,
   SessionPatch,
   StoredAccount,
@@ -614,11 +618,21 @@ export const firestoreStore: DataStore = {
   async deleteClub(clubId: string) {
     invalidateCachedClub(clubId);
     const db = requireFirestore();
-    // Delete tables, sessions & push_subscriptions subcollections
+    // Delete tables, sessions, push_subscriptions & credits (with nested entries) subcollections
     for (const sub of ["tables", "sessions", "push_subscriptions"]) {
       const snap = await getDocs(collection(db, "clubs", clubId, sub));
       await Promise.all(snap.docs.map((d) => deleteDoc(doc(db, "clubs", clubId, sub, d.id))));
     }
+    const creditsSnap = await getDocs(collection(db, "clubs", clubId, "credits"));
+    await Promise.all(
+      creditsSnap.docs.map(async (cd) => {
+        const entriesSnap = await getDocs(collection(db, "clubs", clubId, "credits", cd.id, "entries"));
+        await Promise.all(
+          entriesSnap.docs.map((ed) => deleteDoc(doc(db, "clubs", clubId, "credits", cd.id, "entries", ed.id)))
+        );
+        await deleteDoc(doc(db, "clubs", clubId, "credits", cd.id));
+      })
+    );
     const sessSnap = await getDocs(query(collection(db, "house_sessions"), where("clubId", "==", clubId)));
     await Promise.all(sessSnap.docs.map((d) => deleteDoc(doc(db, "house_sessions", d.id))));
     await deleteDoc(doc(db, "clubs", clubId)).catch(() => {});
@@ -949,5 +963,194 @@ export const firestoreStore: DataStore = {
   async deletePushSubscription(clubId: string, subId: string) {
     const db = requireFirestore();
     await deleteDoc(doc(db, "clubs", clubId, "push_subscriptions", subId)).catch(() => {});
+  },
+
+  async listCreditCustomers(clubId: string) {
+    const db = requireFirestore();
+    const snap = await getDocs(collection(db, "clubs", clubId, "credits"));
+    const items: CreditCustomer[] = snap.docs.map((d) => {
+      const raw = d.data() as Record<string, unknown>;
+      const totalCreditPaisa = Number(raw.totalCreditPaisa ?? 0);
+      const totalPaidPaisa = Number(raw.totalPaidPaisa ?? 0);
+      const balancePaisa =
+        typeof raw.balancePaisa === "number"
+          ? raw.balancePaisa
+          : Math.max(0, totalCreditPaisa - totalPaidPaisa);
+      return {
+        id: d.id,
+        clubId: String(raw.clubId || clubId),
+        name: String(raw.name || "Customer"),
+        phone: raw.phone ? String(raw.phone) : null,
+        totalCreditPaisa,
+        totalPaidPaisa,
+        balancePaisa,
+        entryCount: Number(raw.entryCount ?? 0),
+        lastActivityAt: String(raw.lastActivityAt || raw.updatedAt || raw.createdAt || new Date().toISOString()),
+        createdAt: String(raw.createdAt || new Date().toISOString()),
+        updatedAt: String(raw.updatedAt || new Date().toISOString()),
+      };
+    });
+    items.sort((a, b) => {
+      if (b.balancePaisa !== a.balancePaisa) return b.balancePaisa - a.balancePaisa;
+      return new Date(b.lastActivityAt).getTime() - new Date(a.lastActivityAt).getTime();
+    });
+    return items;
+  },
+
+  async getCreditCustomer(clubId: string, customerId: string) {
+    const db = requireFirestore();
+    const snap = await getDoc(doc(db, "clubs", clubId, "credits", customerId));
+    if (!snap.exists()) return null;
+    const raw = snap.data() as Record<string, unknown>;
+    const totalCreditPaisa = Number(raw.totalCreditPaisa ?? 0);
+    const totalPaidPaisa = Number(raw.totalPaidPaisa ?? 0);
+    const balancePaisa =
+      typeof raw.balancePaisa === "number"
+        ? raw.balancePaisa
+        : Math.max(0, totalCreditPaisa - totalPaidPaisa);
+    return {
+      id: snap.id,
+      clubId: String(raw.clubId || clubId),
+      name: String(raw.name || "Customer"),
+      phone: raw.phone ? String(raw.phone) : null,
+      totalCreditPaisa,
+      totalPaidPaisa,
+      balancePaisa,
+      entryCount: Number(raw.entryCount ?? 0),
+      lastActivityAt: String(raw.lastActivityAt || raw.updatedAt || raw.createdAt || new Date().toISOString()),
+      createdAt: String(raw.createdAt || new Date().toISOString()),
+      updatedAt: String(raw.updatedAt || new Date().toISOString()),
+    };
+  },
+
+  async createCreditCustomer(customer: CreditCustomer) {
+    const db = requireFirestore();
+    await setDoc(doc(db, "clubs", customer.clubId, "credits", customer.id), {
+      ...customer,
+      nameLower: customer.name.trim().toLowerCase(),
+    });
+    return customer;
+  },
+
+  async updateCreditCustomer(
+    clubId: string,
+    customerId: string,
+    patch: CreditCustomerPatch,
+    knownCustomer?: CreditCustomer
+  ) {
+    const db = requireFirestore();
+    const ref = doc(db, "clubs", clubId, "credits", customerId);
+    let existing: Record<string, unknown>;
+    if (knownCustomer) {
+      existing = { ...knownCustomer };
+    } else {
+      const snap = await getDoc(ref);
+      if (!snap.exists()) {
+        throw new Error("Credit customer not found");
+      }
+      existing = snap.data() as Record<string, unknown>;
+    }
+    const nowIso = new Date().toISOString();
+    const updates: Record<string, unknown> = { updatedAt: nowIso };
+    if (patch.name !== undefined) {
+      updates.name = patch.name;
+      updates.nameLower = patch.name.trim().toLowerCase();
+    }
+    if (patch.phone !== undefined) updates.phone = patch.phone;
+    if (patch.totalCreditPaisa !== undefined) updates.totalCreditPaisa = patch.totalCreditPaisa;
+    if (patch.totalPaidPaisa !== undefined) updates.totalPaidPaisa = patch.totalPaidPaisa;
+    if (patch.balancePaisa !== undefined) updates.balancePaisa = patch.balancePaisa;
+    if (patch.entryCount !== undefined) updates.entryCount = patch.entryCount;
+    if (patch.lastActivityAt !== undefined) updates.lastActivityAt = patch.lastActivityAt;
+
+    await setDoc(ref, updates, { merge: true });
+    const merged = { ...existing, ...updates };
+    const totalCreditPaisa = Number(merged.totalCreditPaisa ?? 0);
+    const totalPaidPaisa = Number(merged.totalPaidPaisa ?? 0);
+    const balancePaisa =
+      typeof merged.balancePaisa === "number"
+        ? merged.balancePaisa
+        : Math.max(0, totalCreditPaisa - totalPaidPaisa);
+    return {
+      id: customerId,
+      clubId,
+      name: String(merged.name || "Customer"),
+      phone: merged.phone ? String(merged.phone) : null,
+      totalCreditPaisa,
+      totalPaidPaisa,
+      balancePaisa,
+      entryCount: Number(merged.entryCount ?? 0),
+      lastActivityAt: String(merged.lastActivityAt || nowIso),
+      createdAt: String(merged.createdAt || nowIso),
+      updatedAt: nowIso,
+    };
+  },
+
+  async listCreditEntries(clubId: string, customerId: string) {
+    const db = requireFirestore();
+    const snap = await getDocs(collection(db, "clubs", clubId, "credits", customerId, "entries"));
+    const items: CreditLedgerEntry[] = snap.docs.map((d) => {
+      const raw = d.data() as Record<string, unknown>;
+      const menuItems = Array.isArray(raw.menuItems)
+        ? normalizeMenuItems(
+            raw.menuItems as Array<{ id?: string; name: string; qty: number; ratePaisa: number }>
+          )
+        : [];
+      const rawMode = raw.mode ? String(raw.mode) : null;
+      const rawBilling = raw.billingType ? String(raw.billingType) : null;
+      const rawPm = raw.paymentMethod ? String(raw.paymentMethod) : null;
+      return {
+        id: d.id,
+        clubId: String(raw.clubId || clubId),
+        customerId: String(raw.customerId || customerId),
+        customerName: String(raw.customerName || "Customer"),
+        type: raw.type === "payment" ? "payment" : "credit_bill",
+        amountPaisa: Number(raw.amountPaisa ?? 0),
+        balanceAfterPaisa: Number(raw.balanceAfterPaisa ?? 0),
+        createdAt: String(raw.createdAt || new Date().toISOString()),
+        recordedByName: raw.recordedByName ? String(raw.recordedByName) : null,
+        note: raw.note ? String(raw.note) : null,
+        sessionId: raw.sessionId ? String(raw.sessionId) : null,
+        sessionNumber:
+          raw.sessionNumber !== null && raw.sessionNumber !== undefined ? Number(raw.sessionNumber) : null,
+        tableId: raw.tableId ? String(raw.tableId) : null,
+        tableName: raw.tableName ? String(raw.tableName) : null,
+        mode: rawMode === "pool" || rawMode === "snooker" ? (rawMode as TableMode) : null,
+        billingType:
+          rawBilling === "frame" || rawBilling === "minute" ? (rawBilling as TableBillingType) : null,
+        durationSeconds:
+          raw.durationSeconds !== null && raw.durationSeconds !== undefined
+            ? Number(raw.durationSeconds)
+            : null,
+        ratePerMinutePaisa:
+          raw.ratePerMinutePaisa !== null && raw.ratePerMinutePaisa !== undefined
+            ? Number(raw.ratePerMinutePaisa)
+            : null,
+        framesPlayed:
+          raw.framesPlayed !== null && raw.framesPlayed !== undefined ? Number(raw.framesPlayed) : null,
+        ratePerFramePaisa:
+          raw.ratePerFramePaisa !== null && raw.ratePerFramePaisa !== undefined
+            ? Number(raw.ratePerFramePaisa)
+            : null,
+        menuItems,
+        menuSubtotalPaisa: Number(raw.menuSubtotalPaisa ?? calculateMenuSubtotalPaisa(menuItems)),
+        playFeePaisa: Number(raw.playFeePaisa ?? 0),
+        paymentMethod:
+          rawPm === "cash" || rawPm === "esewa" || rawPm === "khalti" || rawPm === "bank_qr"
+            ? (rawPm as CreditRepaymentMethod)
+            : null,
+      };
+    });
+    items.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    return items;
+  },
+
+  async addCreditEntry(entry: CreditLedgerEntry) {
+    const db = requireFirestore();
+    await setDoc(
+      doc(db, "clubs", entry.clubId, "credits", entry.customerId, "entries", entry.id),
+      entry
+    );
+    return entry;
   },
 };

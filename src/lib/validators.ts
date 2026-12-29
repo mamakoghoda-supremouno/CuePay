@@ -138,10 +138,26 @@ export const otpVerifySchema = z.object({
   scope: z.enum(["manager", "owner"]).optional().default("owner"),
 });
 
-export const ownerAccountActionSchema = z.object({
-  accountId: z.string().min(1),
-  action: z.enum(["approve", "extend_1m", "extend_3m", "extend_1y", "suspend", "activate", "delete"]),
-});
+export const ownerAccountActionSchema = z
+  .object({
+    accountId: z.string().min(1),
+    action: z.enum([
+      "approve",
+      "add_days",
+      "extend_1m",
+      "extend_3m",
+      "extend_1y",
+      "suspend",
+      "activate",
+      "delete",
+    ]),
+    days: z.number().int("Days must be a whole number").min(1, "Enter at least 1 day").max(3650, "Maximum 3,650 days").optional(),
+    tier: z.enum(["trial", "paid"]).optional(),
+  })
+  .refine((d) => d.action !== "add_days" || (typeof d.days === "number" && d.days >= 1), {
+    message: "Please enter a valid whole number of days (1–3650)",
+    path: ["days"],
+  });
 
 export const startGameSchema = z.object({
   tableId: z.string().min(1),
@@ -154,9 +170,40 @@ export const endGameSchema = z.object({
   action: z.enum(["request", "approve", "reject"]).optional(),
 });
 
-export const settlePaymentSchema = z.object({
-  method: z.enum(["khalti", "esewa", "bank_qr", "qr", "cash"]),
+export const settlePaymentSchema = z
+  .object({
+    method: z.enum(["khalti", "esewa", "bank_qr", "qr", "cash", "credit"]),
+    creditCustomerId: z.string().trim().min(1).max(120).optional(),
+    newCustomerName: z.string().trim().min(1, "Customer name is required").max(80).optional(),
+    newCustomerPhone: z.string().trim().max(30).nullable().optional(),
+  })
+  .refine(
+    (d) =>
+      d.method !== "credit" ||
+      Boolean(d.creditCustomerId?.trim()) ||
+      Boolean(d.newCustomerName?.trim()),
+    {
+      message: "Select an existing customer or enter a new customer name for Credit / Khata.",
+      path: ["newCustomerName"],
+    }
+  );
+
+export const createCreditCustomerSchema = z.object({
+  name: z.string().trim().min(1, "Customer name is required").max(80, "Customer name is too long"),
+  phone: z.string().trim().max(30, "Phone number is too long").nullable().optional(),
 });
+
+export const recordCreditPaymentSchema = z
+  .object({
+    amountPaisa: z.number().int().min(1, "Payment amount must be greater than 0").max(500_000_000).optional(),
+    amountRupees: z.number().finite().positive("Payment amount must be greater than 0").max(5_000_000).optional(),
+    paymentMethod: z.enum(["cash", "esewa", "khalti", "bank_qr"]).optional().default("cash"),
+    note: z.string().trim().max(200).nullable().optional(),
+  })
+  .refine((d) => typeof d.amountPaisa === "number" || typeof d.amountRupees === "number", {
+    message: "Please enter a valid payment amount.",
+    path: ["amountRupees"],
+  });
 
 export const updatePlayersSchema = z.object({
   playerCount: z.number().int().min(1).max(20),

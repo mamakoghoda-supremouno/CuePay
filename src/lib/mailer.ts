@@ -387,19 +387,23 @@ export async function sendAccountApprovedEmail(account: HouseAccount): Promise<E
     const baseUrl = getServerAppBaseUrl();
     const expiryDate = formatNepalDateTime(account.subscriptionExpiresAt);
     const isTrial = account.subscriptionTier === "trial";
-    const planLabel = isTrial ? "2-Day Free Trial" : "Paid Subscription";
+    const trialDaysLabel =
+      account.daysRemaining > 0
+        ? `${account.daysRemaining}-Day Free Trial`
+        : "Free Trial";
+    const planLabel = isTrial ? trialDaysLabel : "Paid Subscription";
 
     const info = await transporter.sendMail({
       from: `"CuePay Nepal" <${process.env.SMTP_USER!.trim()}>`,
       to: account.email,
       subject: isTrial
-        ? `Your CuePay 2-Day Free Trial is Approved!`
+        ? `Your CuePay ${trialDaysLabel} is Approved!`
         : `Your CuePay Paid Subscription is Active!`,
       text: `Hi,\n\nYour CuePay account (${account.email}) has been approved by Hridaya Adhikari.\nPlan: ${planLabel}\nActive through: ${expiryDate} NPT\n\nOpen CuePay to create your private password (or sign in): ${baseUrl}\n`,
       html: `
         <div style="font-family:Inter,system-ui,sans-serif;background:#080d1a;color:#f1f5f9;padding:28px;border-radius:16px;max-width:520px;margin:0 auto;border:1px solid #1e293b;">
           <div style="font-size:12px;letter-spacing:1.2px;text-transform:uppercase;color:#10b981;font-weight:700;">CuePay Nepal</div>
-          <h2 style="margin:8px 0 6px;color:#ffffff;">${isTrial ? "2-Day Free Trial Approved!" : "Paid Subscription Active!"}</h2>
+          <h2 style="margin:8px 0 6px;color:#ffffff;">${isTrial ? `${escapeHtml(trialDaysLabel)} Approved!` : "Paid Subscription Active!"}</h2>
           <p style="color:#cbd5e1;font-size:14px;line-height:1.6;">
             Your email <code>${escapeHtml(account.email)}</code> is now approved on <strong>CuePay</strong>.
             ${account.passwordSet ? "Sign in with your private password to continue." : "Open CuePay now to create your own private password (never visible to anyone, including the owner) and set up your club inside Manager's Vault."}

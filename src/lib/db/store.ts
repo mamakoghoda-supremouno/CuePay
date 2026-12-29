@@ -15,6 +15,9 @@ import {
 import type {
   AccountRole,
   AccountStatus,
+  CreditCustomer,
+  CreditLedgerEntry,
+  CreditRepaymentMethod,
   HouseAccount,
   HouseConfig,
   MenuBillItem,
@@ -24,11 +27,13 @@ import type {
   SettlementMethod,
   SnookerTable,
   SubscriptionTier,
+  TableBillingType,
   TableLiveStatus,
   TableMode,
   TableSession,
   ThemeMode,
 } from "@/lib/types";
+import { normalizeMenuItems } from "@/lib/billing";
 
 export interface StoredAccount extends HouseAccount {
   passwordHash: string;
@@ -110,6 +115,16 @@ export interface SessionPatch {
   paidAt?: string | null;
 }
 
+export interface CreditCustomerPatch {
+  name?: string;
+  phone?: string | null;
+  totalCreditPaisa?: number;
+  totalPaidPaisa?: number;
+  balancePaisa?: number;
+  entryCount?: number;
+  lastActivityAt?: string;
+}
+
 export interface DataStore {
   getAccountById(id: string, nowMs?: number): Promise<StoredAccount | null>;
   getAccountByEmail(email: string, nowMs?: number): Promise<StoredAccount | null>;
@@ -167,6 +182,18 @@ export interface DataStore {
   savePushSubscription(sub: PushSubscriptionRecord): Promise<void>;
   listClubPushSubscriptions(clubId: string): Promise<PushSubscriptionRecord[]>;
   deletePushSubscription(clubId: string, subId: string): Promise<void>;
+
+  listCreditCustomers(clubId: string): Promise<CreditCustomer[]>;
+  getCreditCustomer(clubId: string, customerId: string): Promise<CreditCustomer | null>;
+  createCreditCustomer(customer: CreditCustomer): Promise<CreditCustomer>;
+  updateCreditCustomer(
+    clubId: string,
+    customerId: string,
+    patch: CreditCustomerPatch,
+    knownCustomer?: CreditCustomer
+  ): Promise<CreditCustomer>;
+  listCreditEntries(clubId: string, customerId: string): Promise<CreditLedgerEntry[]>;
+  addCreditEntry(entry: CreditLedgerEntry): Promise<CreditLedgerEntry>;
 }
 
 function mapStoredAccountRow(row: Record<string, unknown>, nowMs = Date.now()): StoredAccount {
@@ -736,6 +763,222 @@ const sqliteStore: DataStore = {
   async deletePushSubscription(clubId, subId) {
     const db = getDb();
     db.prepare("DELETE FROM push_subscriptions WHERE club_id = ? AND id = ?").run(clubId, subId);
+  },
+
+  async listCreditCustomers(clubId) {
+    const db = getDb();
+    const rows = db
+      .prepare(
+        "SELECT * FROM credit_customers WHERE club_id = ? ORDER BY balance_paisa DESC, last_activity_at DESC"
+      )
+      .all(clubId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      clubId: String(r.club_id),
+      name: String(r.name),
+      phone: r.phone ? String(r.phone) : null,
+      totalCreditPaisa: Number(r.total_credit_paisa ?? 0),
+      totalPaidPaisa: Number(r.total_paid_paisa ?? 0),
+      balancePaisa: Number(r.balance_paisa ?? 0),
+      entryCount: Number(r.entry_count ?? 0),
+      lastActivityAt: String(r.last_activity_at),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  },
+
+  async getCreditCustomer(clubId, customerId) {
+    const db = getDb();
+    const r = db
+      .prepare("SELECT * FROM credit_customers WHERE club_id = ? AND id = ? LIMIT 1")
+      .get(clubId, customerId) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      clubId: String(r.club_id),
+      name: String(r.name),
+      phone: r.phone ? String(r.phone) : null,
+      totalCreditPaisa: Number(r.total_credit_paisa ?? 0),
+      totalPaidPaisa: Number(r.total_paid_paisa ?? 0),
+      balancePaisa: Number(r.balance_paisa ?? 0),
+      entryCount: Number(r.entry_count ?? 0),
+      lastActivityAt: String(r.last_activity_at),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  },
+
+  async createCreditCustomer(customer) {
+    const db = getDb();
+    db.prepare(`
+      INSERT INTO credit_customers (
+        id, club_id, name, name_lower, phone, total_credit_paisa, total_paid_paisa, balance_paisa, entry_count, last_activity_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      customer.id,
+      customer.clubId,
+      customer.name,
+      customer.name.trim().toLowerCase(),
+      customer.phone,
+      customer.totalCreditPaisa,
+      customer.totalPaidPaisa,
+      customer.balancePaisa,
+      customer.entryCount,
+      customer.lastActivityAt,
+      customer.createdAt,
+      customer.updatedAt
+    );
+    return customer;
+  },
+
+  async updateCreditCustomer(clubId, customerId, patch) {
+    return withTransaction((db) => {
+      const nowIso = new Date().toISOString();
+      db.prepare(`
+        UPDATE credit_customers
+        SET name = COALESCE(?, name),
+            name_lower = COALESCE(?, name_lower),
+            phone = CASE WHEN ? = 1 THEN ? ELSE phone END,
+            total_credit_paisa = COALESCE(?, total_credit_paisa),
+            total_paid_paisa = COALESCE(?, total_paid_paisa),
+            balance_paisa = COALESCE(?, balance_paisa),
+            entry_count = COALESCE(?, entry_count),
+            last_activity_at = COALESCE(?, last_activity_at),
+            updated_at = ?
+        WHERE club_id = ? AND id = ?
+      `).run(
+        patch.name ?? null,
+        patch.name ? patch.name.trim().toLowerCase() : null,
+        patch.phone !== undefined ? 1 : 0,
+        patch.phone ?? null,
+        patch.totalCreditPaisa ?? null,
+        patch.totalPaidPaisa ?? null,
+        patch.balancePaisa ?? null,
+        patch.entryCount ?? null,
+        patch.lastActivityAt ?? null,
+        nowIso,
+        clubId,
+        customerId
+      );
+      const r = db
+        .prepare("SELECT * FROM credit_customers WHERE club_id = ? AND id = ? LIMIT 1")
+        .get(clubId, customerId) as Record<string, unknown> | undefined;
+      if (!r) throw new Error("Credit customer not found");
+      return {
+        id: String(r.id),
+        clubId: String(r.club_id),
+        name: String(r.name),
+        phone: r.phone ? String(r.phone) : null,
+        totalCreditPaisa: Number(r.total_credit_paisa ?? 0),
+        totalPaidPaisa: Number(r.total_paid_paisa ?? 0),
+        balancePaisa: Number(r.balance_paisa ?? 0),
+        entryCount: Number(r.entry_count ?? 0),
+        lastActivityAt: String(r.last_activity_at),
+        createdAt: String(r.created_at),
+        updatedAt: String(r.updated_at),
+      };
+    });
+  },
+
+  async listCreditEntries(clubId, customerId) {
+    const db = getDb();
+    const rows = db
+      .prepare(
+        "SELECT * FROM credit_entries WHERE club_id = ? AND customer_id = ? ORDER BY created_at DESC"
+      )
+      .all(clubId, customerId) as Array<Record<string, unknown>>;
+    return rows.map((r) => {
+      let parsedMenu: MenuBillItem[] = [];
+      try {
+        const raw = JSON.parse(String(r.menu_items_json || "[]"));
+        if (Array.isArray(raw)) parsedMenu = normalizeMenuItems(raw);
+      } catch {
+        parsedMenu = [];
+      }
+      const rawMode = r.mode ? String(r.mode) : null;
+      const rawBilling = r.billing_type ? String(r.billing_type) : null;
+      const rawPm = r.payment_method ? String(r.payment_method) : null;
+      return {
+        id: String(r.id),
+        clubId: String(r.club_id),
+        customerId: String(r.customer_id),
+        customerName: String(r.customer_name),
+        type: r.type === "payment" ? "payment" : "credit_bill",
+        amountPaisa: Number(r.amount_paisa ?? 0),
+        balanceAfterPaisa: Number(r.balance_after_paisa ?? 0),
+        createdAt: String(r.created_at),
+        recordedByName: r.recorded_by_name ? String(r.recorded_by_name) : null,
+        note: r.note ? String(r.note) : null,
+        sessionId: r.session_id ? String(r.session_id) : null,
+        sessionNumber:
+          r.session_number !== null && r.session_number !== undefined ? Number(r.session_number) : null,
+        tableId: r.table_id ? String(r.table_id) : null,
+        tableName: r.table_name ? String(r.table_name) : null,
+        mode: rawMode === "pool" || rawMode === "snooker" ? (rawMode as TableMode) : null,
+        billingType:
+          rawBilling === "frame" || rawBilling === "minute" ? (rawBilling as TableBillingType) : null,
+        durationSeconds:
+          r.duration_seconds !== null && r.duration_seconds !== undefined
+            ? Number(r.duration_seconds)
+            : null,
+        ratePerMinutePaisa:
+          r.rate_per_minute_paisa !== null && r.rate_per_minute_paisa !== undefined
+            ? Number(r.rate_per_minute_paisa)
+            : null,
+        framesPlayed:
+          r.frames_played !== null && r.frames_played !== undefined ? Number(r.frames_played) : null,
+        ratePerFramePaisa:
+          r.rate_per_frame_paisa !== null && r.rate_per_frame_paisa !== undefined
+            ? Number(r.rate_per_frame_paisa)
+            : null,
+        menuItems: parsedMenu,
+        menuSubtotalPaisa: Number(r.menu_subtotal_paisa ?? 0),
+        playFeePaisa: Number(r.play_fee_paisa ?? 0),
+        paymentMethod:
+          rawPm === "cash" || rawPm === "esewa" || rawPm === "khalti" || rawPm === "bank_qr"
+            ? (rawPm as CreditRepaymentMethod)
+            : null,
+      };
+    });
+  },
+
+  async addCreditEntry(entry) {
+    const db = getDb();
+    db.prepare(`
+      INSERT INTO credit_entries (
+        id, club_id, customer_id, customer_name, type, amount_paisa, balance_after_paisa,
+        created_at, recorded_by_name, note,
+        session_id, session_number, table_id, table_name, mode, billing_type,
+        duration_seconds, rate_per_minute_paisa, frames_played, rate_per_frame_paisa,
+        menu_items_json, menu_subtotal_paisa, play_fee_paisa, payment_method
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      entry.id,
+      entry.clubId,
+      entry.customerId,
+      entry.customerName,
+      entry.type,
+      entry.amountPaisa,
+      entry.balanceAfterPaisa,
+      entry.createdAt,
+      entry.recordedByName,
+      entry.note,
+      entry.sessionId,
+      entry.sessionNumber,
+      entry.tableId,
+      entry.tableName,
+      entry.mode,
+      entry.billingType,
+      entry.durationSeconds,
+      entry.ratePerMinutePaisa,
+      entry.framesPlayed,
+      entry.ratePerFramePaisa,
+      JSON.stringify(entry.menuItems || []),
+      entry.menuSubtotalPaisa,
+      entry.playFeePaisa,
+      entry.paymentMethod
+    );
+    return entry;
   },
 };
 

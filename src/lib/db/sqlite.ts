@@ -214,7 +214,7 @@ function initializeSchema(db: NodeDatabaseSync) {
       ended_at TEXT,
       duration_seconds INTEGER,
       final_amount_paisa INTEGER,
-      payment_method TEXT CHECK (payment_method IN ('khalti', 'esewa', 'bank_qr', 'qr', 'cash')),
+      payment_method TEXT CHECK (payment_method IN ('khalti', 'esewa', 'bank_qr', 'qr', 'cash', 'credit')),
       settled_by_account_id TEXT,
       settled_by_name TEXT,
       paid_at TEXT,
@@ -258,6 +258,52 @@ function initializeSchema(db: NodeDatabaseSync) {
     );
 
     CREATE INDEX IF NOT EXISTS idx_push_subscriptions_club ON push_subscriptions(club_id);
+
+    CREATE TABLE IF NOT EXISTS credit_customers (
+      id TEXT PRIMARY KEY,
+      club_id TEXT NOT NULL REFERENCES house_clubs(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      name_lower TEXT NOT NULL,
+      phone TEXT,
+      total_credit_paisa INTEGER NOT NULL DEFAULT 0,
+      total_paid_paisa INTEGER NOT NULL DEFAULT 0,
+      balance_paisa INTEGER NOT NULL DEFAULT 0,
+      entry_count INTEGER NOT NULL DEFAULT 0,
+      last_activity_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_credit_customers_club ON credit_customers(club_id);
+
+    CREATE TABLE IF NOT EXISTS credit_entries (
+      id TEXT PRIMARY KEY,
+      club_id TEXT NOT NULL REFERENCES house_clubs(id) ON DELETE CASCADE,
+      customer_id TEXT NOT NULL REFERENCES credit_customers(id) ON DELETE CASCADE,
+      customer_name TEXT NOT NULL,
+      type TEXT NOT NULL CHECK (type IN ('credit_bill', 'payment')),
+      amount_paisa INTEGER NOT NULL,
+      balance_after_paisa INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+      recorded_by_name TEXT,
+      note TEXT,
+      session_id TEXT,
+      session_number INTEGER,
+      table_id TEXT,
+      table_name TEXT,
+      mode TEXT,
+      billing_type TEXT,
+      duration_seconds INTEGER,
+      rate_per_minute_paisa INTEGER,
+      frames_played INTEGER,
+      rate_per_frame_paisa INTEGER,
+      menu_items_json TEXT NOT NULL DEFAULT '[]',
+      menu_subtotal_paisa INTEGER NOT NULL DEFAULT 0,
+      play_fee_paisa INTEGER NOT NULL DEFAULT 0,
+      payment_method TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_credit_entries_customer ON credit_entries(club_id, customer_id, created_at DESC);
   `);
 
   ensureColumn(db, "house_clubs", "rate_per_frame_paisa", "INTEGER NOT NULL DEFAULT 5000");

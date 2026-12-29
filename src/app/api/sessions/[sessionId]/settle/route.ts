@@ -16,6 +16,14 @@ export async function POST(
       sessionId,
       clubId,
       method: body.method,
+      credit:
+        body.method === "credit"
+          ? {
+              customerId: body.creditCustomerId,
+              newCustomerName: body.newCustomerName,
+              newCustomerPhone: body.newCustomerPhone ?? null,
+            }
+          : undefined,
       settledBy: {
         id: staff.id,
         fullName: staff.fullName,

@@ -1,10 +1,10 @@
 "use client";
 
-import React from "react";
-import { Minus, Plus, UtensilsCrossed } from "lucide-react";
+import React, { useMemo, useState } from "react";
+import { BookOpen, Minus, Plus, Search, UserPlus, UtensilsCrossed } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { formatDurationReadable, formatNepalDateTime, formatNpr, paisaToRupees } from "@/lib/money";
-import type { MenuBillItem, TableBillingType, TableMode } from "@/lib/types";
+import type { CreditCustomer, MenuBillItem, TableBillingType, TableMode } from "@/lib/types";
 
 export interface CheckoutReceiptProps {
   clubName: string;
@@ -186,5 +186,239 @@ export const CheckoutReceipt = React.memo(function CheckoutReceipt({
         </div>
       </div>
     </div>
+  );
+});
+
+export interface CreditCheckoutPanelProps {
+  grandTotalPaisa: number;
+  customers: CreditCustomer[];
+  loadingCustomers?: boolean;
+  submitting?: boolean;
+  error?: string | null;
+  onCancel: () => void;
+  onConfirmCredit: (payload: {
+    creditCustomerId?: string;
+    newCustomerName?: string;
+    newCustomerPhone?: string | null;
+  }) => void;
+}
+
+/**
+ * Inline Checkout "Put on Credit / Khata" selector panel:
+ * Lets the manager pick an existing customer (searchable by name or phone)
+ * OR quickly create a new customer with Name + optional Phone and save the full itemized bill.
+ */
+export const CreditCheckoutPanel = React.memo(function CreditCheckoutPanel({
+  grandTotalPaisa,
+  customers,
+  loadingCustomers = false,
+  submitting = false,
+  error = null,
+  onCancel,
+  onConfirmCredit,
+}: CreditCheckoutPanelProps) {
+  const [mode, setMode] = useState<"existing" | "new">(customers.length > 0 ? "existing" : "new");
+  const [search, setSearch] = useState("");
+  const [selectedId, setSelectedId] = useState<string>("");
+  const [newName, setNewName] = useState("");
+  const [newPhone, setNewPhone] = useState("");
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return customers;
+    return customers.filter(
+      (c) => c.name.toLowerCase().includes(q) || (c.phone && c.phone.toLowerCase().includes(q))
+    );
+  }, [customers, search]);
+
+  const selectedCustomer = useMemo(
+    () => customers.find((c) => c.id === selectedId) ?? null,
+    [customers, selectedId]
+  );
+
+  const canSubmit =
+    !submitting &&
+    (mode === "existing" ? Boolean(selectedCustomer) : newName.trim().length > 0);
+
+  function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!canSubmit) return;
+    if (mode === "existing" && selectedCustomer) {
+      onConfirmCredit({ creditCustomerId: selectedCustomer.id });
+    } else {
+      onConfirmCredit({
+        newCustomerName: newName.trim(),
+        newCustomerPhone: newPhone.trim() || null,
+      });
+    }
+  }
+
+  return (
+    <form
+      onSubmit={handleSubmit}
+      className="rounded-2xl border border-amber-500/45 bg-slate-950/90 p-4 space-y-3.5"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-sm font-bold text-amber-300">
+          <BookOpen className="h-4 w-4 shrink-0" />
+          Put Bill on Credit / Khata
+        </div>
+        <button
+          type="button"
+          onClick={onCancel}
+          className="text-xs font-semibold text-slate-400 hover:text-white transition-colors"
+        >
+          Cancel
+        </button>
+      </div>
+
+      {/* Mode Switch: Existing Customer vs Quick New Customer */}
+      <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-slate-900 p-1 border border-slate-800">
+        <button
+          type="button"
+          onClick={() => setMode("existing")}
+          className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold transition-colors ${
+            mode === "existing"
+              ? "bg-amber-500 text-slate-950"
+              : "text-slate-300 hover:text-white"
+          }`}
+        >
+          <Search className="h-3.5 w-3.5" />
+          Existing ({customers.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setMode("new")}
+          className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold transition-colors ${
+            mode === "new"
+              ? "bg-amber-500 text-slate-950"
+              : "text-slate-300 hover:text-white"
+          }`}
+        >
+          <UserPlus className="h-3.5 w-3.5" />
+          New Customer
+        </button>
+      </div>
+
+      {mode === "existing" ? (
+        <div className="space-y-2.5">
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search customer by name or phone..."
+              className="h-9 w-full rounded-xl border border-slate-700 bg-slate-900 pl-9 pr-3 text-xs text-white placeholder:text-slate-500 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500"
+            />
+          </div>
+
+          {loadingCustomers ? (
+            <div className="py-4 text-center text-xs text-slate-400">Loading Khata customers...</div>
+          ) : filtered.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-800 p-4 text-center space-y-2">
+              <p className="text-xs text-slate-400">
+                {customers.length === 0
+                  ? "No Khata customers yet. Add your first customer below."
+                  : "No matching customer found."}
+              </p>
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  if (search.trim()) setNewName(search.trim());
+                  setMode("new");
+                }}
+              >
+                <UserPlus className="h-3.5 w-3.5 text-amber-300" />
+                {search.trim() ? `Add "${search.trim()}" as New Customer` : "Add New Customer"}
+              </Button>
+            </div>
+          ) : (
+            <div className="max-h-40 overflow-y-auto space-y-1.5 pr-0.5">
+              {filtered.map((c) => {
+                const isSelected = c.id === selectedId;
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => setSelectedId(c.id)}
+                    className={`w-full flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition-colors ${
+                      isSelected
+                        ? "border-amber-500 bg-amber-500/15 text-white"
+                        : "border-slate-800 bg-slate-900/70 text-slate-200 hover:border-slate-700"
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold truncate">{c.name}</div>
+                      {c.phone && <div className="text-[11px] text-slate-400">{c.phone}</div>}
+                    </div>
+                    <div className="text-right shrink-0">
+                      <div
+                        className={`text-xs font-bold font-mono tabular-nums ${
+                          c.balancePaisa > 0 ? "text-amber-300" : "text-emerald-400"
+                        }`}
+                      >
+                        {c.balancePaisa > 0 ? `Due ${formatNpr(c.balancePaisa)}` : "Settled"}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="grid gap-2.5 sm:grid-cols-2">
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+              Customer Name <span className="text-rose-400">*</span>
+            </label>
+            <input
+              type="text"
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              placeholder="e.g. Ram"
+              autoFocus
+              required
+              maxLength={80}
+              className="h-9 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 text-xs text-white placeholder:text-slate-500 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+              Phone Number <span className="text-slate-500">(optional)</span>
+            </label>
+            <input
+              type="tel"
+              value={newPhone}
+              onChange={(e) => setNewPhone(e.target.value)}
+              placeholder="98XXXXXXXX"
+              maxLength={30}
+              className="h-9 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 text-xs text-white placeholder:text-slate-500 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500"
+            />
+          </div>
+        </div>
+      )}
+
+      {error && (
+        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+          {error}
+        </div>
+      )}
+
+      <Button
+        type="submit"
+        size="lg"
+        disabled={!canSubmit}
+        className="w-full h-11 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold"
+      >
+        <BookOpen className="h-4 w-4" />
+        {submitting
+          ? "Saving to Credit / Khata..."
+          : `Save ${formatNpr(grandTotalPaisa)} to Credit / Khata`}
+      </Button>
+    </form>
   );
 });

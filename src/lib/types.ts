@@ -2,7 +2,9 @@ export type TableLiveStatus = "available" | "active" | "awaiting_payment";
 export type TableMode = "snooker" | "pool";
 export type TableBillingType = "minute" | "frame";
 export type SessionLiveStatus = "active" | "awaiting_payment" | "paid";
-export type SettlementMethod = "khalti" | "esewa" | "bank_qr" | "qr" | "cash";
+export type SettlementMethod = "khalti" | "esewa" | "bank_qr" | "qr" | "cash" | "credit";
+export type CreditEntryType = "credit_bill" | "payment";
+export type CreditRepaymentMethod = "cash" | "esewa" | "khalti" | "bank_qr";
 export type ThemeMode = "dark" | "gray" | "light";
 export type AccountRole = "platform_owner" | "manager" | "waiter";
 export type AccountStatus = "pending" | "pending_verification" | "active" | "suspended";
@@ -177,4 +179,45 @@ export interface PushSubscriptionRecord {
   userAgent: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface CreditCustomer {
+  id: string;
+  clubId: string;
+  name: string;
+  phone: string | null;
+  totalCreditPaisa: number;
+  totalPaidPaisa: number;
+  balancePaisa: number;
+  entryCount: number;
+  lastActivityAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreditLedgerEntry {
+  id: string;
+  clubId: string;
+  customerId: string;
+  customerName: string;
+  type: CreditEntryType;
+  amountPaisa: number;
+  balanceAfterPaisa: number;
+  createdAt: string;
+  recordedByName: string | null;
+  note: string | null;
+  sessionId: string | null;
+  sessionNumber: number | null;
+  tableId: string | null;
+  tableName: string | null;
+  mode: TableMode | null;
+  billingType: TableBillingType | null;
+  durationSeconds: number | null;
+  ratePerMinutePaisa: number | null;
+  framesPlayed: number | null;
+  ratePerFramePaisa: number | null;
+  menuItems: MenuBillItem[];
+  menuSubtotalPaisa: number;
+  playFeePaisa: number;
+  paymentMethod: CreditRepaymentMethod | null;
 }

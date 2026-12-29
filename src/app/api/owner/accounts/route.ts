@@ -38,11 +38,14 @@ export async function POST(req: Request) {
     const updated = await manageAccountSubscription({
       accountId: body.accountId,
       action: body.action,
+      days: body.days,
+      tier: body.tier,
       ownerEmail: owner.email || "hridayaadhikari700@gmail.com",
     });
     if (
       updated &&
       (body.action === "approve" ||
+        body.action === "add_days" ||
         body.action === "extend_1m" ||
         body.action === "extend_3m" ||
         body.action === "extend_1y")

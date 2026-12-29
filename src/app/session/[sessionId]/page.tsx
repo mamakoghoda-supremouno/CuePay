@@ -72,7 +72,7 @@ interface PlayerSessionData {
     endedAt: string | null;
     durationSeconds: number | null;
     finalAmountPaisa: number | null;
-    paymentMethod: "khalti" | "esewa" | "bank_qr" | "qr" | "cash" | null;
+    paymentMethod: "khalti" | "esewa" | "bank_qr" | "qr" | "cash" | "credit" | null;
     paidAt: string | null;
   };
   elapsedSeconds: number;
@@ -675,6 +675,8 @@ export default function PlayerLiveSessionPage() {
                 <span className="text-emerald-300 font-semibold uppercase">
                   {data.session.paymentMethod === "cash"
                     ? "Cash at Counter"
+                    : data.session.paymentMethod === "credit"
+                    ? "Credit / Khata"
                     : data.session.paymentMethod === "khalti"
                     ? "Khalti"
                     : data.session.paymentMethod === "esewa"

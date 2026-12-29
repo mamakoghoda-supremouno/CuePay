@@ -16,6 +16,9 @@ import { sendClubPushNotification } from "@/lib/push";
 import { getServerAppBaseUrl } from "@/lib/server-url";
 import { slugify } from "@/lib/utils";
 import type {
+  CreditCustomer,
+  CreditLedgerEntry,
+  CreditRepaymentMethod,
   HouseAccount,
   HouseConfig,
   LiveTableCardData,
@@ -169,11 +172,14 @@ export async function getDashboardSnapshot(clubId: string, serverNow = new Date(
   let todayKhaltiPaisa = 0;
   let todayEsewaPaisa = 0;
   let todayBankQrPaisa = 0;
+  let todayCreditPaisa = 0;
 
   for (const s of todayPaid) {
     const amt = Number(s.finalAmountPaisa || 0);
     if (s.paymentMethod === "cash") {
       todayCashPaisa += amt;
+    } else if (s.paymentMethod === "credit") {
+      todayCreditPaisa += amt;
     } else {
       todayQrPaisa += amt;
       if (s.paymentMethod === "khalti") todayKhaltiPaisa += amt;
@@ -229,6 +235,7 @@ export async function getDashboardSnapshot(clubId: string, serverNow = new Date(
       todayKhaltiPaisa,
       todayEsewaPaisa,
       todayBankQrPaisa,
+      todayCreditPaisa,
       todayTotalPaisa: todayCashPaisa + todayQrPaisa,
       todaySettledCount: todayPaid.length,
     },
@@ -596,15 +603,26 @@ const METHOD_LABELS: Record<SettlementMethod, string> = {
   bank_qr: "Bank / Business QR",
   qr: "QR Pay",
   cash: "Cash",
+  credit: "Credit / Khata",
 };
 
 export async function settleTablePayment(params: {
   sessionId: string;
   clubId: string;
   method: SettlementMethod;
+  credit?: {
+    customerId?: string;
+    newCustomerName?: string;
+    newCustomerPhone?: string | null;
+  };
   settledBy?: { id: string; fullName: string; role: string } | null;
   serverNow?: Date;
-}): Promise<{ session: TableSession; table: SnookerTable }> {
+}): Promise<{
+  session: TableSession;
+  table: SnookerTable;
+  creditCustomer?: CreditCustomer;
+  creditEntry?: CreditLedgerEntry;
+}> {
   const now = params.serverNow ?? new Date();
   const store = getStore();
 
@@ -650,6 +668,90 @@ export async function settleTablePayment(params: {
     ? `${params.settledBy.fullName} (${params.settledBy.role === "waiter" ? "Waiter" : "Manager"})`
     : null;
 
+  let resolvedCustomer: CreditCustomer | undefined;
+  let createdCreditEntry: CreditLedgerEntry | undefined;
+
+  if (params.method === "credit") {
+    const customerId = params.credit?.customerId?.trim();
+    const newName = params.credit?.newCustomerName?.trim();
+    const newPhone = params.credit?.newCustomerPhone?.trim() || null;
+
+    if (customerId) {
+      const existing = await store.getCreditCustomer(params.clubId, customerId);
+      if (!existing) {
+        throw new HouseEngineError("Selected Credit / Khata customer was not found.", 404, "CREDIT_CUSTOMER_NOT_FOUND");
+      }
+      resolvedCustomer = existing;
+    } else if (newName) {
+      resolvedCustomer = await createClubCreditCustomer(params.clubId, {
+        name: newName,
+        phone: newPhone,
+        serverNow: now,
+      });
+    } else {
+      throw new HouseEngineError(
+        "Please select an existing customer or enter a new customer name for Credit / Khata.",
+        400,
+        "CREDIT_CUSTOMER_REQUIRED"
+      );
+    }
+  }
+
+  const nowIso = now.toISOString();
+  const safeFinalAmount = finalAmountPaisa ?? 0;
+
+  const creditWrites: Promise<unknown>[] = [];
+  if (params.method === "credit" && resolvedCustomer) {
+    const nextTotalCredit = resolvedCustomer.totalCreditPaisa + safeFinalAmount;
+    const nextBalance = Math.max(0, nextTotalCredit - resolvedCustomer.totalPaidPaisa);
+    const nextEntryCount = resolvedCustomer.entryCount + 1;
+    const entry: CreditLedgerEntry = {
+      id: newId("kht"),
+      clubId: params.clubId,
+      customerId: resolvedCustomer.id,
+      customerName: resolvedCustomer.name,
+      type: "credit_bill",
+      amountPaisa: safeFinalAmount,
+      balanceAfterPaisa: nextBalance,
+      createdAt: nowIso,
+      recordedByName: settledByLabel,
+      note: null,
+      sessionId: session.id,
+      sessionNumber: session.sessionNumber,
+      tableId: table.id,
+      tableName: table.name,
+      mode: session.mode,
+      billingType: session.billingType,
+      durationSeconds: durationSeconds ?? 0,
+      ratePerMinutePaisa: session.ratePerMinutePaisa,
+      framesPlayed: session.framesPlayed,
+      ratePerFramePaisa: session.ratePerFramePaisa,
+      menuItems: session.menuItems || [],
+      menuSubtotalPaisa,
+      playFeePaisa: playFeePaisa ?? 0,
+      paymentMethod: null,
+    };
+    createdCreditEntry = entry;
+    creditWrites.push(
+      store.addCreditEntry(entry),
+      store
+        .updateCreditCustomer(
+          params.clubId,
+          resolvedCustomer.id,
+          {
+            totalCreditPaisa: nextTotalCredit,
+            balancePaisa: nextBalance,
+            entryCount: nextEntryCount,
+            lastActivityAt: nowIso,
+          },
+          resolvedCustomer
+        )
+        .then((updatedCust) => {
+          resolvedCustomer = updatedCust;
+        })
+    );
+  }
+
   const [updatedSession, updatedTable] = await Promise.all([
     store.updateSession(
       session.id,
@@ -660,11 +762,11 @@ export async function settleTablePayment(params: {
         durationSeconds: durationSeconds ?? 0,
         playFeePaisa,
         menuSubtotalPaisa,
-        finalAmountPaisa: finalAmountPaisa ?? 0,
+        finalAmountPaisa: safeFinalAmount,
         paymentMethod: params.method,
         settledByAccountId: params.settledBy?.id ?? null,
         settledByName: settledByLabel,
-        paidAt: now.toISOString(),
+        paidAt: nowIso,
       },
       session
     ),
@@ -675,9 +777,13 @@ export async function settleTablePayment(params: {
       { endRequestedAt: null, activeSessionId: null },
       table
     ),
+    ...creditWrites,
   ]);
 
-  const via = METHOD_LABELS[params.method] || params.method;
+  const via =
+    params.method === "credit" && resolvedCustomer
+      ? `Credit / Khata (${resolvedCustomer.name})`
+      : METHOD_LABELS[params.method] || params.method;
   const byText = params.settledBy ? ` by ${params.settledBy.fullName}` : "";
   emitHouseEvent("payment_settled", {
     clubId: updatedTable.clubId,
@@ -685,10 +791,22 @@ export async function settleTablePayment(params: {
     tableNumber: updatedTable.tableNumber,
     tableName: updatedTable.name,
     sessionId: updatedSession.id,
-    message: `${updatedTable.name} paid via ${via}${byText} — Table available`,
+    message: `${updatedTable.name} settled via ${via}${byText} — Table available`,
   });
 
-  return { session: updatedSession, table: updatedTable };
+  if (params.method === "credit" && resolvedCustomer) {
+    emitHouseEvent("credit_updated", {
+      clubId: updatedTable.clubId,
+      message: `Added ${formatNpr(safeFinalAmount)} to ${resolvedCustomer.name}'s Credit / Khata`,
+    });
+  }
+
+  return {
+    session: updatedSession,
+    table: updatedTable,
+    creditCustomer: resolvedCustomer,
+    creditEntry: createdCreditEntry,
+  };
 }
 
 export async function updateSessionPlayerCount(
@@ -1162,8 +1280,10 @@ export async function listAllManagedAccounts(nowMs = Date.now()): Promise<HouseA
 
 export async function manageAccountSubscription(params: {
   accountId: string;
-  action: "approve" | "extend_1m" | "extend_3m" | "extend_1y" | "suspend" | "activate" | "delete";
+  action: "approve" | "add_days" | "extend_1m" | "extend_3m" | "extend_1y" | "suspend" | "activate" | "delete";
   ownerEmail: string;
+  days?: number;
+  tier?: "trial" | "paid";
   serverNow?: Date;
 }): Promise<HouseAccount | null> {
   const now = params.serverNow ?? new Date();
@@ -1232,6 +1352,30 @@ export async function manageAccountSubscription(params: {
       },
       now.getTime()
     );
+  } else if (params.action === "add_days") {
+    const daysToAdd = Math.floor(Number(params.days ?? 0));
+    if (!Number.isInteger(daysToAdd) || daysToAdd < 1 || daysToAdd > 3650) {
+      throw new HouseEngineError("Please enter a valid whole number of days (1–3650).", 400, "INVALID_DAYS");
+    }
+    const existingMs = current.subscriptionExpiresAt
+      ? new Date(current.subscriptionExpiresAt).getTime()
+      : 0;
+    const baseMs = Number.isFinite(existingMs) && existingMs > now.getTime() ? existingMs : now.getTime();
+    const nextExpiry = new Date(baseMs + daysToAdd * 86_400_000).toISOString();
+    const nextTier =
+      params.tier ??
+      (current.subscriptionTier === "paid" && !current.isExpired ? "paid" : "trial");
+    updatedStored = await store.updateAccount(
+      params.accountId,
+      {
+        status: "active",
+        subscriptionTier: nextTier,
+        approvedAt: current.approvedAt ?? now.toISOString(),
+        approvedBy: params.ownerEmail,
+        subscriptionExpiresAt: nextExpiry,
+      },
+      now.getTime()
+    );
   } else {
     const daysToAdd =
       params.action === "extend_1y"
@@ -1269,4 +1413,187 @@ export async function manageAccountSubscription(params: {
   }
 
   return mapped;
+}
+
+// ============================================================
+// Customer Credit / Khata Ledger Engine
+// Isolated per clubId under clubs/{clubId}/credits/{customerId}/entries
+// ============================================================
+
+export async function listClubCreditCustomers(
+  clubId: string,
+  searchQuery?: string
+): Promise<{
+  customers: CreditCustomer[];
+  summary: {
+    customerCount: number;
+    customersWithDueCount: number;
+    totalPendingPaisa: number;
+  };
+}> {
+  const all = await getStore().listCreditCustomers(clubId);
+  const q = (searchQuery || "").trim().toLowerCase();
+  const customers = q
+    ? all.filter(
+        (c) =>
+          c.name.toLowerCase().includes(q) ||
+          (c.phone && c.phone.toLowerCase().includes(q))
+      )
+    : all;
+
+  let totalPendingPaisa = 0;
+  let customersWithDueCount = 0;
+  for (const c of all) {
+    if (c.balancePaisa > 0) {
+      totalPendingPaisa += c.balancePaisa;
+      customersWithDueCount += 1;
+    }
+  }
+
+  return {
+    customers,
+    summary: {
+      customerCount: all.length,
+      customersWithDueCount,
+      totalPendingPaisa,
+    },
+  };
+}
+
+export async function createClubCreditCustomer(
+  clubId: string,
+  input: { name: string; phone?: string | null; serverNow?: Date }
+): Promise<CreditCustomer> {
+  const cleanName = input.name.trim();
+  if (!cleanName) {
+    throw new HouseEngineError("Customer name is required.", 400, "CUSTOMER_NAME_REQUIRED");
+  }
+  const cleanPhone = input.phone?.trim() || null;
+  const nowIso = (input.serverNow ?? new Date()).toISOString();
+
+  const customer: CreditCustomer = {
+    id: newId("cred"),
+    clubId,
+    name: cleanName,
+    phone: cleanPhone,
+    totalCreditPaisa: 0,
+    totalPaidPaisa: 0,
+    balancePaisa: 0,
+    entryCount: 0,
+    lastActivityAt: nowIso,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  const created = await getStore().createCreditCustomer(customer);
+  emitHouseEvent("credit_updated", {
+    clubId,
+    message: `Added Credit / Khata customer: ${created.name}`,
+  });
+  return created;
+}
+
+export async function getClubCreditLedger(
+  clubId: string,
+  customerId: string
+): Promise<{ customer: CreditCustomer; entries: CreditLedgerEntry[] }> {
+  const store = getStore();
+  const customer = await store.getCreditCustomer(clubId, customerId);
+  if (!customer) {
+    throw new HouseEngineError("Credit customer not found", 404, "CREDIT_CUSTOMER_NOT_FOUND");
+  }
+  const entries = await store.listCreditEntries(clubId, customerId);
+  return { customer, entries };
+}
+
+export async function recordClubCreditPayment(params: {
+  clubId: string;
+  customerId: string;
+  amountPaisa: number;
+  paymentMethod?: CreditRepaymentMethod;
+  note?: string | null;
+  recordedBy?: { id: string; fullName: string; role: string } | null;
+  serverNow?: Date;
+}): Promise<{ customer: CreditCustomer; entry: CreditLedgerEntry }> {
+  const store = getStore();
+  const nowIso = (params.serverNow ?? new Date()).toISOString();
+  const amountPaisa = Math.round(params.amountPaisa);
+
+  if (!Number.isInteger(amountPaisa) || amountPaisa <= 0) {
+    throw new HouseEngineError("Payment amount must be greater than NPR 0.", 400, "INVALID_PAYMENT_AMOUNT");
+  }
+
+  const customer = await store.getCreditCustomer(params.clubId, params.customerId);
+  if (!customer) {
+    throw new HouseEngineError("Credit customer not found", 404, "CREDIT_CUSTOMER_NOT_FOUND");
+  }
+
+  if (customer.balancePaisa <= 0) {
+    throw new HouseEngineError(`${customer.name} has no pending balance to settle.`, 400, "NO_PENDING_BALANCE");
+  }
+
+  if (amountPaisa > customer.balancePaisa) {
+    throw new HouseEngineError(
+      `Payment (${formatNpr(amountPaisa)}) exceeds pending balance (${formatNpr(customer.balancePaisa)}).`,
+      400,
+      "PAYMENT_EXCEEDS_BALANCE"
+    );
+  }
+
+  const nextTotalPaid = customer.totalPaidPaisa + amountPaisa;
+  const nextBalance = Math.max(0, customer.totalCreditPaisa - nextTotalPaid);
+  const nextEntryCount = customer.entryCount + 1;
+
+  const recordedByName = params.recordedBy
+    ? `${params.recordedBy.fullName} (${params.recordedBy.role === "waiter" ? "Waiter" : "Manager"})`
+    : null;
+
+  const entry: CreditLedgerEntry = {
+    id: newId("kpay"),
+    clubId: params.clubId,
+    customerId: customer.id,
+    customerName: customer.name,
+    type: "payment",
+    amountPaisa,
+    balanceAfterPaisa: nextBalance,
+    createdAt: nowIso,
+    recordedByName,
+    note: params.note?.trim() || null,
+    sessionId: null,
+    sessionNumber: null,
+    tableId: null,
+    tableName: null,
+    mode: null,
+    billingType: null,
+    durationSeconds: null,
+    ratePerMinutePaisa: null,
+    framesPlayed: null,
+    ratePerFramePaisa: null,
+    menuItems: [],
+    menuSubtotalPaisa: 0,
+    playFeePaisa: 0,
+    paymentMethod: params.paymentMethod ?? "cash",
+  };
+
+  const [, updatedCustomer] = await Promise.all([
+    store.addCreditEntry(entry),
+    store.updateCreditCustomer(
+      params.clubId,
+      customer.id,
+      {
+        totalPaidPaisa: nextTotalPaid,
+        balancePaisa: nextBalance,
+        entryCount: nextEntryCount,
+        lastActivityAt: nowIso,
+      },
+      customer
+    ),
+  ]);
+
+  emitHouseEvent("credit_updated", {
+    clubId: params.clubId,
+    message: `Recorded ${formatNpr(amountPaisa)} repayment from ${updatedCustomer.name}`,
+  });
+
+  return { customer: updatedCustomer, entry };
 }

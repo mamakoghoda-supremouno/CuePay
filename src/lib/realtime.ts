@@ -9,6 +9,7 @@ export interface HouseRealtimeEvent {
     | "payment_settled"
     | "table_updated"
     | "vault_updated"
+    | "credit_updated"
     | "account_locked";
   clubId?: string;
   accountId?: string;

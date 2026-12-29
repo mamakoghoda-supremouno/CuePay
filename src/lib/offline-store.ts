@@ -45,6 +45,9 @@ export type OfflineMutationInput =
       tableId: string;
       sessionId: string;
       method: SettlementMethod;
+      creditCustomerId?: string;
+      newCustomerName?: string;
+      newCustomerPhone?: string | null;
     };
 
 export type OfflineMutation = OfflineMutationInput & {
@@ -260,7 +263,12 @@ export async function flushOfflineQueue(clubId: string): Promise<{
         res = await fetch(`/api/sessions/${resolvedSessionId}/settle`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ method: op.method }),
+          body: JSON.stringify({
+            method: op.method,
+            ...(op.creditCustomerId ? { creditCustomerId: op.creditCustomerId } : {}),
+            ...(op.newCustomerName ? { newCustomerName: op.newCustomerName } : {}),
+            ...(op.newCustomerPhone !== undefined ? { newCustomerPhone: op.newCustomerPhone } : {}),
+          }),
         });
       }
 
