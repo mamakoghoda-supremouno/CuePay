@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { AlertTriangle, ArrowRight, Clock, Minus, Play, Plus, Users } from "lucide-react";
 import { BrandLogo } from "@/components/brand-logo";
+import { SnookerScoreboard } from "@/components/snooker-scoreboard";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { StatusBadge } from "@/components/ui/status-badge";
@@ -227,6 +228,11 @@ export default function PlayerQrLandingPage() {
                 </>
               )}
             </div>
+
+            {/* Live Snooker Scoreboard (Player 1 vs Player 2, 0–147 sliders) */}
+            {tableMode === "snooker" && (
+              <SnookerScoreboard storageKey={`table_${data.table.id}`} />
+            )}
 
             {startError && (
               <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3.5 text-sm text-rose-300">

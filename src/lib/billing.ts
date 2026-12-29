@@ -17,11 +17,13 @@ export function resolveTableBillingType(table: {
   const hasMin =
     table.customRatePerMinutePaisa !== null &&
     table.customRatePerMinutePaisa !== undefined &&
-    table.customRatePerMinutePaisa > 0;
+    Number.isFinite(table.customRatePerMinutePaisa) &&
+    table.customRatePerMinutePaisa >= 0;
   const hasFrame =
     table.customRatePerFramePaisa !== null &&
     table.customRatePerFramePaisa !== undefined &&
-    table.customRatePerFramePaisa > 0;
+    Number.isFinite(table.customRatePerFramePaisa) &&
+    table.customRatePerFramePaisa >= 0;
   // Legacy safety: if both somehow exist in old Firestore docs, follow table mode
   if (hasMin && hasFrame) {
     return table.mode === "pool" ? "frame" : "minute";

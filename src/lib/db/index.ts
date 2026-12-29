@@ -198,6 +198,15 @@ export function mapTableSession(r: Row): TableSession {
     finalAmountPaisa:
       r.final_amount_paisa !== null && r.final_amount_paisa !== undefined ? Number(r.final_amount_paisa) : null,
     paymentMethod: r.payment_method ? (r.payment_method as TableSession["paymentMethod"]) : null,
+    paidNowPaisa:
+      r.paid_now_paisa !== null && r.paid_now_paisa !== undefined ? Number(r.paid_now_paisa) : null,
+    paidNowMethod: r.paid_now_method
+      ? (r.paid_now_method as TableSession["paidNowMethod"])
+      : null,
+    creditAmountPaisa:
+      r.credit_amount_paisa !== null && r.credit_amount_paisa !== undefined
+        ? Number(r.credit_amount_paisa)
+        : null,
     settledByAccountId: r.settled_by_account_id ? String(r.settled_by_account_id) : null,
     settledByName: r.settled_by_name ? String(r.settled_by_name) : null,
     paidAt: r.paid_at ? String(r.paid_at) : null,

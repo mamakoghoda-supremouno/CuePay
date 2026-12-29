@@ -24,12 +24,14 @@ import { paisaToRupees, rupeesToPaisa } from "@/lib/money";
 import type {
   AccountRole,
   AccountStatus,
+  ClubExpense,
   CreditCustomer,
   CreditLedgerEntry,
   CreditRepaymentMethod,
   HouseAccount,
   HouseConfig,
   OtpPurpose,
+  PaidNowMethod,
   PushSubscriptionRecord,
   SnookerTable,
   SubscriptionTier,
@@ -234,7 +236,10 @@ function mapSessionDoc(raw: Record<string, unknown>): TableSession {
     billingType,
     sessionNumber: Math.max(1, Number(raw.sessionNumber || 1)),
     playerCount: Number(raw.playerCount || 2),
-    ratePerMinutePaisa: Number(raw.ratePerMinutePaisa || 500),
+    ratePerMinutePaisa:
+      raw.ratePerMinutePaisa !== null && raw.ratePerMinutePaisa !== undefined
+        ? Number(raw.ratePerMinutePaisa)
+        : 500,
     ratePerFramePaisa: Number(raw.ratePerFramePaisa ?? DEFAULT_POOL_RATE_PER_FRAME_PAISA),
     framesPlayed: Math.max(1, Number(raw.framesPlayed || 1)),
     menuItems,
@@ -250,6 +255,13 @@ function mapSessionDoc(raw: Record<string, unknown>): TableSession {
     finalAmountPaisa:
       raw.finalAmountPaisa !== null && raw.finalAmountPaisa !== undefined ? Number(raw.finalAmountPaisa) : null,
     paymentMethod: raw.paymentMethod ? (raw.paymentMethod as TableSession["paymentMethod"]) : null,
+    paidNowPaisa:
+      raw.paidNowPaisa !== null && raw.paidNowPaisa !== undefined ? Number(raw.paidNowPaisa) : null,
+    paidNowMethod: raw.paidNowMethod ? (String(raw.paidNowMethod) as PaidNowMethod) : null,
+    creditAmountPaisa:
+      raw.creditAmountPaisa !== null && raw.creditAmountPaisa !== undefined
+        ? Number(raw.creditAmountPaisa)
+        : null,
     settledByAccountId: raw.settledByAccountId ? String(raw.settledByAccountId) : null,
     settledByName: raw.settledByName ? String(raw.settledByName) : null,
     paidAt: raw.paidAt ? String(raw.paidAt) : null,
@@ -618,8 +630,8 @@ export const firestoreStore: DataStore = {
   async deleteClub(clubId: string) {
     invalidateCachedClub(clubId);
     const db = requireFirestore();
-    // Delete tables, sessions, push_subscriptions & credits (with nested entries) subcollections
-    for (const sub of ["tables", "sessions", "push_subscriptions"]) {
+    // Delete tables, sessions, push_subscriptions, expenses & credits (with nested entries) subcollections
+    for (const sub of ["tables", "sessions", "push_subscriptions", "expenses"]) {
       const snap = await getDocs(collection(db, "clubs", clubId, sub));
       await Promise.all(snap.docs.map((d) => deleteDoc(doc(db, "clubs", clubId, sub, d.id))));
     }
@@ -899,6 +911,9 @@ export const firestoreStore: DataStore = {
     if (patch.durationSeconds !== undefined) updates.durationSeconds = patch.durationSeconds;
     if (patch.finalAmountPaisa !== undefined) updates.finalAmountPaisa = patch.finalAmountPaisa;
     if (patch.paymentMethod !== undefined) updates.paymentMethod = patch.paymentMethod;
+    if (patch.paidNowPaisa !== undefined) updates.paidNowPaisa = patch.paidNowPaisa;
+    if (patch.paidNowMethod !== undefined) updates.paidNowMethod = patch.paidNowMethod;
+    if (patch.creditAmountPaisa !== undefined) updates.creditAmountPaisa = patch.creditAmountPaisa;
     if (patch.settledByAccountId !== undefined) updates.settledByAccountId = patch.settledByAccountId;
     if (patch.settledByName !== undefined) updates.settledByName = patch.settledByName;
     if (patch.paidAt !== undefined) updates.paidAt = patch.paidAt;
@@ -990,10 +1005,9 @@ export const firestoreStore: DataStore = {
         updatedAt: String(raw.updatedAt || new Date().toISOString()),
       };
     });
-    items.sort((a, b) => {
-      if (b.balancePaisa !== a.balancePaisa) return b.balancePaisa - a.balancePaisa;
-      return new Date(b.lastActivityAt).getTime() - new Date(a.lastActivityAt).getTime();
-    });
+    items.sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true })
+    );
     return items;
   },
 
@@ -1099,16 +1113,27 @@ export const firestoreStore: DataStore = {
       const rawMode = raw.mode ? String(raw.mode) : null;
       const rawBilling = raw.billingType ? String(raw.billingType) : null;
       const rawPm = raw.paymentMethod ? String(raw.paymentMethod) : null;
+      const entryType = raw.type === "payment" ? "payment" : "credit_bill";
+      const amountPaisa = Number(raw.amountPaisa ?? 0);
+      const balanceAfterPaisa = Number(raw.balanceAfterPaisa ?? 0);
+      const previousBalancePaisa =
+        typeof raw.previousBalancePaisa === "number"
+          ? raw.previousBalancePaisa
+          : entryType === "payment"
+          ? balanceAfterPaisa + amountPaisa
+          : Math.max(0, balanceAfterPaisa - amountPaisa);
       return {
         id: d.id,
         clubId: String(raw.clubId || clubId),
         customerId: String(raw.customerId || customerId),
         customerName: String(raw.customerName || "Customer"),
-        type: raw.type === "payment" ? "payment" : "credit_bill",
-        amountPaisa: Number(raw.amountPaisa ?? 0),
-        balanceAfterPaisa: Number(raw.balanceAfterPaisa ?? 0),
+        type: entryType,
+        amountPaisa,
+        previousBalancePaisa,
+        balanceAfterPaisa,
         createdAt: String(raw.createdAt || new Date().toISOString()),
-        recordedByName: raw.recordedByName ? String(raw.recordedByName) : null,
+        recordedByName: raw.recordedByName ? String(raw.recordedByName) : raw.recordedBy ? String(raw.recordedBy) : null,
+        authorizedBy: raw.authorizedBy ? String(raw.authorizedBy) : null,
         note: raw.note ? String(raw.note) : null,
         sessionId: raw.sessionId ? String(raw.sessionId) : null,
         sessionNumber:
@@ -1139,6 +1164,15 @@ export const firestoreStore: DataStore = {
           rawPm === "cash" || rawPm === "esewa" || rawPm === "khalti" || rawPm === "bank_qr"
             ? (rawPm as CreditRepaymentMethod)
             : null,
+        totalBillPaisa:
+          raw.totalBillPaisa !== null && raw.totalBillPaisa !== undefined
+            ? Number(raw.totalBillPaisa)
+            : null,
+        paidNowPaisa:
+          raw.paidNowPaisa !== null && raw.paidNowPaisa !== undefined
+            ? Number(raw.paidNowPaisa)
+            : null,
+        paidNowMethod: raw.paidNowMethod ? (String(raw.paidNowMethod) as PaidNowMethod) : null,
       };
     });
     items.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
@@ -1147,10 +1181,63 @@ export const firestoreStore: DataStore = {
 
   async addCreditEntry(entry: CreditLedgerEntry) {
     const db = requireFirestore();
+    const firestorePayload: Record<string, unknown> = {
+      ...entry,
+      recordedBy: entry.recordedByName,
+      previousBalance: paisaToRupees(entry.previousBalancePaisa),
+      newBalance: paisaToRupees(entry.balanceAfterPaisa),
+    };
+    if (entry.type === "payment") {
+      firestorePayload.amountPaid = paisaToRupees(entry.amountPaisa);
+    }
+    if (typeof entry.totalBillPaisa === "number") {
+      firestorePayload.totalBill = paisaToRupees(entry.totalBillPaisa);
+    }
+    if (typeof entry.paidNowPaisa === "number") {
+      firestorePayload.paidNow = paisaToRupees(entry.paidNowPaisa);
+    }
     await setDoc(
       doc(db, "clubs", entry.clubId, "credits", entry.customerId, "entries", entry.id),
-      entry
+      firestorePayload
     );
     return entry;
+  },
+
+  async listClubExpenses(clubId: string) {
+    const db = requireFirestore();
+    const snap = await getDocs(collection(db, "clubs", clubId, "expenses"));
+    const items: ClubExpense[] = snap.docs.map((d) => {
+      const raw = d.data() as Record<string, unknown>;
+      return {
+        id: d.id,
+        clubId: String(raw.clubId || clubId),
+        category: String(raw.category || "Other"),
+        item: String(raw.item || ""),
+        amountPaisa: Number(raw.amountPaisa ?? 0),
+        expenseDate: String(raw.expenseDate || new Date().toISOString().slice(0, 10)),
+        recordedByName: raw.recordedByName ? String(raw.recordedByName) : null,
+        createdAt: String(raw.createdAt || new Date().toISOString()),
+        updatedAt: String(raw.updatedAt || new Date().toISOString()),
+      };
+    });
+    items.sort((a, b) => {
+      if (b.expenseDate !== a.expenseDate) return b.expenseDate.localeCompare(a.expenseDate);
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    });
+    return items;
+  },
+
+  async createClubExpense(expense: ClubExpense) {
+    const db = requireFirestore();
+    await setDoc(doc(db, "clubs", expense.clubId, "expenses", expense.id), {
+      ...expense,
+      amountRupees: paisaToRupees(expense.amountPaisa),
+    });
+    return expense;
+  },
+
+  async deleteClubExpense(clubId: string, expenseId: string) {
+    const db = requireFirestore();
+    await deleteDoc(doc(db, "clubs", clubId, "expenses", expenseId)).catch(() => {});
   },
 };

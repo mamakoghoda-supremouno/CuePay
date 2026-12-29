@@ -710,7 +710,7 @@ export function AccountGate({
                     </button>
                   </div>
                   <p className="text-[11px] text-slate-500">
-                    Encrypted privately — customize your club profile inside Manager&apos;s Vault after approval.
+                    Encrypted privately — customize your club name, tables, and payment QRs right from your dashboard after approval.
                   </p>
                 </div>
 

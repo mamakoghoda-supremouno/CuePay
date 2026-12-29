@@ -18,6 +18,7 @@ import {
 import { BrandLogo } from "@/components/brand-logo";
 import { CheckoutReceipt } from "@/components/checkout-receipt";
 import { LiveSessionHero, LiveSessionSummaryRow } from "@/components/live-table-timer";
+import { SnookerScoreboard } from "@/components/snooker-scoreboard";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Modal } from "@/components/ui/modal";
@@ -72,7 +73,7 @@ interface PlayerSessionData {
     endedAt: string | null;
     durationSeconds: number | null;
     finalAmountPaisa: number | null;
-    paymentMethod: "khalti" | "esewa" | "bank_qr" | "qr" | "cash" | "credit" | null;
+    paymentMethod: "khalti" | "esewa" | "bank_qr" | "qr" | "cash" | "credit" | "split" | null;
     paidAt: string | null;
   };
   elapsedSeconds: number;
@@ -458,6 +459,11 @@ export default function PlayerLiveSessionPage() {
             </div>
 
             <CardContent className="p-6 space-y-4">
+              {/* Live Snooker Scoreboard (Player 1 vs Player 2, 0–147 sliders) */}
+              {sessionMode === "snooker" && (
+                <SnookerScoreboard storageKey={`table_${data.table.id}`} />
+              )}
+
               {menuItems.length > 0 && (
                 <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3.5 space-y-2 text-xs">
                   <div className="flex items-center justify-between font-semibold text-amber-200">
@@ -677,6 +683,8 @@ export default function PlayerLiveSessionPage() {
                     ? "Cash at Counter"
                     : data.session.paymentMethod === "credit"
                     ? "Credit / Khata"
+                    : data.session.paymentMethod === "split"
+                    ? "Split (Pay Now + Credit)"
                     : data.session.paymentMethod === "khalti"
                     ? "Khalti"
                     : data.session.paymentMethod === "esewa"

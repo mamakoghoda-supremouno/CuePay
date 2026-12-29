@@ -406,7 +406,7 @@ export async function sendAccountApprovedEmail(account: HouseAccount): Promise<E
           <h2 style="margin:8px 0 6px;color:#ffffff;">${isTrial ? `${escapeHtml(trialDaysLabel)} Approved!` : "Paid Subscription Active!"}</h2>
           <p style="color:#cbd5e1;font-size:14px;line-height:1.6;">
             Your email <code>${escapeHtml(account.email)}</code> is now approved on <strong>CuePay</strong>.
-            ${account.passwordSet ? "Sign in with your private password to continue." : "Open CuePay now to create your own private password (never visible to anyone, including the owner) and set up your club inside Manager's Vault."}
+            ${account.passwordSet ? "Sign in with your private password to continue." : "Open CuePay now to create your own private password (never visible to anyone, including the owner) and set up your club right from the dashboard."}
           </p>
           <p style="color:#34d399;font-size:14px;font-weight:600;">
             ${escapeHtml(planLabel)} Valid Until: ${escapeHtml(expiryDate)} NPT

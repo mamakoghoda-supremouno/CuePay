@@ -525,7 +525,7 @@ export default function OwnerAdminPage() {
               </span>
             </p>
             <p className="text-xs text-slate-500 mt-1">
-              Privacy-isolated control panel: manages account approvals, 2-Day Free Trials, Paid Subscriptions, and Account Locks only. Manager passwords, club dashboards, rates, QRs, and vaults remain strictly private. Locking a user immediately interrupts their session and signs them out.
+              Privacy-isolated control panel: manages account approvals, custom Free Trials, Paid Subscriptions, and Account Locks only. Manager passwords, club dashboards, rates, QRs, and club data remain strictly private. Locking a user immediately interrupts their session and signs them out.
             </p>
           </div>
         </div>

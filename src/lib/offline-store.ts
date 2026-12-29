@@ -1,4 +1,4 @@
-import type { HouseAccount, MenuBillItem, SettlementMethod } from "@/lib/types";
+import type { HouseAccount, MenuBillItem, PaidNowMethod, SettlementMethod } from "@/lib/types";
 
 const VERIFIED_ACCOUNT_KEY = "cuepay_verified_account_v1";
 const DASHBOARD_CACHE_PREFIX = "cuepay_dashboard_cache_v1_";
@@ -45,9 +45,13 @@ export type OfflineMutationInput =
       tableId: string;
       sessionId: string;
       method: SettlementMethod;
+      paidNowPaisa?: number;
+      paidNowMethod?: PaidNowMethod;
       creditCustomerId?: string;
       newCustomerName?: string;
       newCustomerPhone?: string | null;
+      creditAuthorizedBy?: string | null;
+      creditNote?: string | null;
     };
 
 export type OfflineMutation = OfflineMutationInput & {
@@ -265,9 +269,13 @@ export async function flushOfflineQueue(clubId: string): Promise<{
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             method: op.method,
+            ...(op.paidNowPaisa !== undefined ? { paidNowPaisa: op.paidNowPaisa } : {}),
+            ...(op.paidNowMethod ? { paidNowMethod: op.paidNowMethod } : {}),
             ...(op.creditCustomerId ? { creditCustomerId: op.creditCustomerId } : {}),
             ...(op.newCustomerName ? { newCustomerName: op.newCustomerName } : {}),
             ...(op.newCustomerPhone !== undefined ? { newCustomerPhone: op.newCustomerPhone } : {}),
+            ...(op.creditAuthorizedBy !== undefined ? { creditAuthorizedBy: op.creditAuthorizedBy } : {}),
+            ...(op.creditNote !== undefined ? { creditNote: op.creditNote } : {}),
           }),
         });
       }

@@ -15,6 +15,7 @@ import {
 import type {
   AccountRole,
   AccountStatus,
+  ClubExpense,
   CreditCustomer,
   CreditLedgerEntry,
   CreditRepaymentMethod,
@@ -22,6 +23,7 @@ import type {
   HouseConfig,
   MenuBillItem,
   OtpPurpose,
+  PaidNowMethod,
   PushSubscriptionRecord,
   SessionLiveStatus,
   SettlementMethod,
@@ -110,6 +112,9 @@ export interface SessionPatch {
   durationSeconds?: number | null;
   finalAmountPaisa?: number | null;
   paymentMethod?: SettlementMethod | null;
+  paidNowPaisa?: number | null;
+  paidNowMethod?: PaidNowMethod | null;
+  creditAmountPaisa?: number | null;
   settledByAccountId?: string | null;
   settledByName?: string | null;
   paidAt?: string | null;
@@ -194,6 +199,10 @@ export interface DataStore {
   ): Promise<CreditCustomer>;
   listCreditEntries(clubId: string, customerId: string): Promise<CreditLedgerEntry[]>;
   addCreditEntry(entry: CreditLedgerEntry): Promise<CreditLedgerEntry>;
+
+  listClubExpenses(clubId: string): Promise<ClubExpense[]>;
+  createClubExpense(expense: ClubExpense): Promise<ClubExpense>;
+  deleteClubExpense(clubId: string, expenseId: string): Promise<void>;
 }
 
 function mapStoredAccountRow(row: Record<string, unknown>, nowMs = Date.now()): StoredAccount {
@@ -663,6 +672,9 @@ const sqliteStore: DataStore = {
             duration_seconds = CASE WHEN ? = 1 THEN ? ELSE duration_seconds END,
             final_amount_paisa = CASE WHEN ? = 1 THEN ? ELSE final_amount_paisa END,
             payment_method = CASE WHEN ? = 1 THEN ? ELSE payment_method END,
+            paid_now_paisa = CASE WHEN ? = 1 THEN ? ELSE paid_now_paisa END,
+            paid_now_method = CASE WHEN ? = 1 THEN ? ELSE paid_now_method END,
+            credit_amount_paisa = CASE WHEN ? = 1 THEN ? ELSE credit_amount_paisa END,
             settled_by_account_id = CASE WHEN ? = 1 THEN ? ELSE settled_by_account_id END,
             settled_by_name = CASE WHEN ? = 1 THEN ? ELSE settled_by_name END,
             paid_at = CASE WHEN ? = 1 THEN ? ELSE paid_at END,
@@ -687,6 +699,12 @@ const sqliteStore: DataStore = {
         patch.finalAmountPaisa ?? null,
         patch.paymentMethod !== undefined ? 1 : 0,
         patch.paymentMethod ?? null,
+        patch.paidNowPaisa !== undefined ? 1 : 0,
+        patch.paidNowPaisa ?? null,
+        patch.paidNowMethod !== undefined ? 1 : 0,
+        patch.paidNowMethod ?? null,
+        patch.creditAmountPaisa !== undefined ? 1 : 0,
+        patch.creditAmountPaisa ?? null,
         patch.settledByAccountId !== undefined ? 1 : 0,
         patch.settledByAccountId ?? null,
         patch.settledByName !== undefined ? 1 : 0,
@@ -769,7 +787,7 @@ const sqliteStore: DataStore = {
     const db = getDb();
     const rows = db
       .prepare(
-        "SELECT * FROM credit_customers WHERE club_id = ? ORDER BY balance_paisa DESC, last_activity_at DESC"
+        "SELECT * FROM credit_customers WHERE club_id = ? ORDER BY name_lower ASC, name ASC"
       )
       .all(clubId) as Array<Record<string, unknown>>;
     return rows.map((r) => ({
@@ -898,16 +916,27 @@ const sqliteStore: DataStore = {
       const rawMode = r.mode ? String(r.mode) : null;
       const rawBilling = r.billing_type ? String(r.billing_type) : null;
       const rawPm = r.payment_method ? String(r.payment_method) : null;
+      const entryType = r.type === "payment" ? "payment" : "credit_bill";
+      const amountPaisa = Number(r.amount_paisa ?? 0);
+      const balanceAfterPaisa = Number(r.balance_after_paisa ?? 0);
+      const previousBalancePaisa =
+        r.previous_balance_paisa !== null && r.previous_balance_paisa !== undefined
+          ? Number(r.previous_balance_paisa)
+          : entryType === "payment"
+          ? balanceAfterPaisa + amountPaisa
+          : Math.max(0, balanceAfterPaisa - amountPaisa);
       return {
         id: String(r.id),
         clubId: String(r.club_id),
         customerId: String(r.customer_id),
         customerName: String(r.customer_name),
-        type: r.type === "payment" ? "payment" : "credit_bill",
-        amountPaisa: Number(r.amount_paisa ?? 0),
-        balanceAfterPaisa: Number(r.balance_after_paisa ?? 0),
+        type: entryType,
+        amountPaisa,
+        previousBalancePaisa,
+        balanceAfterPaisa,
         createdAt: String(r.created_at),
         recordedByName: r.recorded_by_name ? String(r.recorded_by_name) : null,
+        authorizedBy: r.authorized_by ? String(r.authorized_by) : null,
         note: r.note ? String(r.note) : null,
         sessionId: r.session_id ? String(r.session_id) : null,
         sessionNumber:
@@ -938,6 +967,15 @@ const sqliteStore: DataStore = {
           rawPm === "cash" || rawPm === "esewa" || rawPm === "khalti" || rawPm === "bank_qr"
             ? (rawPm as CreditRepaymentMethod)
             : null,
+        totalBillPaisa:
+          r.total_bill_paisa !== null && r.total_bill_paisa !== undefined
+            ? Number(r.total_bill_paisa)
+            : null,
+        paidNowPaisa:
+          r.paid_now_paisa !== null && r.paid_now_paisa !== undefined
+            ? Number(r.paid_now_paisa)
+            : null,
+        paidNowMethod: r.paid_now_method ? (String(r.paid_now_method) as PaidNowMethod) : null,
       };
     });
   },
@@ -946,12 +984,13 @@ const sqliteStore: DataStore = {
     const db = getDb();
     db.prepare(`
       INSERT INTO credit_entries (
-        id, club_id, customer_id, customer_name, type, amount_paisa, balance_after_paisa,
-        created_at, recorded_by_name, note,
+        id, club_id, customer_id, customer_name, type, amount_paisa, previous_balance_paisa, balance_after_paisa,
+        created_at, recorded_by_name, authorized_by, note,
         session_id, session_number, table_id, table_name, mode, billing_type,
         duration_seconds, rate_per_minute_paisa, frames_played, rate_per_frame_paisa,
-        menu_items_json, menu_subtotal_paisa, play_fee_paisa, payment_method
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        menu_items_json, menu_subtotal_paisa, play_fee_paisa, payment_method,
+        total_bill_paisa, paid_now_paisa, paid_now_method
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       entry.id,
       entry.clubId,
@@ -959,9 +998,11 @@ const sqliteStore: DataStore = {
       entry.customerName,
       entry.type,
       entry.amountPaisa,
+      entry.previousBalancePaisa,
       entry.balanceAfterPaisa,
       entry.createdAt,
       entry.recordedByName,
+      entry.authorizedBy,
       entry.note,
       entry.sessionId,
       entry.sessionNumber,
@@ -976,9 +1017,55 @@ const sqliteStore: DataStore = {
       JSON.stringify(entry.menuItems || []),
       entry.menuSubtotalPaisa,
       entry.playFeePaisa,
-      entry.paymentMethod
+      entry.paymentMethod,
+      entry.totalBillPaisa ?? null,
+      entry.paidNowPaisa ?? null,
+      entry.paidNowMethod ?? null
     );
     return entry;
+  },
+
+  async listClubExpenses(clubId) {
+    const db = getDb();
+    const rows = db
+      .prepare("SELECT * FROM club_expenses WHERE club_id = ? ORDER BY expense_date DESC, created_at DESC")
+      .all(clubId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      clubId: String(r.club_id),
+      category: String(r.category),
+      item: String(r.item || ""),
+      amountPaisa: Number(r.amount_paisa ?? 0),
+      expenseDate: String(r.expense_date),
+      recordedByName: r.recorded_by_name ? String(r.recorded_by_name) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  },
+
+  async createClubExpense(expense) {
+    const db = getDb();
+    db.prepare(`
+      INSERT INTO club_expenses (
+        id, club_id, category, item, amount_paisa, expense_date, recorded_by_name, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      expense.id,
+      expense.clubId,
+      expense.category,
+      expense.item,
+      expense.amountPaisa,
+      expense.expenseDate,
+      expense.recordedByName,
+      expense.createdAt,
+      expense.updatedAt
+    );
+    return expense;
+  },
+
+  async deleteClubExpense(clubId, expenseId) {
+    const db = getDb();
+    db.prepare("DELETE FROM club_expenses WHERE club_id = ? AND id = ?").run(clubId, expenseId);
   },
 };
 

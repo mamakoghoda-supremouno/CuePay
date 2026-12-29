@@ -214,7 +214,10 @@ function initializeSchema(db: NodeDatabaseSync) {
       ended_at TEXT,
       duration_seconds INTEGER,
       final_amount_paisa INTEGER,
-      payment_method TEXT CHECK (payment_method IN ('khalti', 'esewa', 'bank_qr', 'qr', 'cash', 'credit')),
+      payment_method TEXT CHECK (payment_method IN ('khalti', 'esewa', 'bank_qr', 'qr', 'cash', 'credit', 'split')),
+      paid_now_paisa INTEGER,
+      paid_now_method TEXT,
+      credit_amount_paisa INTEGER,
       settled_by_account_id TEXT,
       settled_by_name TEXT,
       paid_at TEXT,
@@ -283,9 +286,11 @@ function initializeSchema(db: NodeDatabaseSync) {
       customer_name TEXT NOT NULL,
       type TEXT NOT NULL CHECK (type IN ('credit_bill', 'payment')),
       amount_paisa INTEGER NOT NULL,
+      previous_balance_paisa INTEGER NOT NULL DEFAULT 0,
       balance_after_paisa INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
       recorded_by_name TEXT,
+      authorized_by TEXT,
       note TEXT,
       session_id TEXT,
       session_number INTEGER,
@@ -300,10 +305,27 @@ function initializeSchema(db: NodeDatabaseSync) {
       menu_items_json TEXT NOT NULL DEFAULT '[]',
       menu_subtotal_paisa INTEGER NOT NULL DEFAULT 0,
       play_fee_paisa INTEGER NOT NULL DEFAULT 0,
-      payment_method TEXT
+      payment_method TEXT,
+      total_bill_paisa INTEGER,
+      paid_now_paisa INTEGER,
+      paid_now_method TEXT
     );
 
     CREATE INDEX IF NOT EXISTS idx_credit_entries_customer ON credit_entries(club_id, customer_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS club_expenses (
+      id TEXT PRIMARY KEY,
+      club_id TEXT NOT NULL REFERENCES house_clubs(id) ON DELETE CASCADE,
+      category TEXT NOT NULL,
+      item TEXT NOT NULL DEFAULT '',
+      amount_paisa INTEGER NOT NULL DEFAULT 0,
+      expense_date TEXT NOT NULL,
+      recorded_by_name TEXT,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_club_expenses_club_date ON club_expenses(club_id, expense_date DESC);
   `);
 
   ensureColumn(db, "house_clubs", "rate_per_frame_paisa", "INTEGER NOT NULL DEFAULT 5000");
@@ -326,6 +348,14 @@ function initializeSchema(db: NodeDatabaseSync) {
   ensureColumn(db, "house_sessions", "started_at_ms", "INTEGER");
   ensureColumn(db, "house_sessions", "end_requested_at", "TEXT");
   ensureColumn(db, "push_subscriptions", "device_type", "TEXT NOT NULL DEFAULT 'desktop'");
+  ensureColumn(db, "credit_entries", "previous_balance_paisa", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(db, "credit_entries", "authorized_by", "TEXT");
+  ensureColumn(db, "credit_entries", "total_bill_paisa", "INTEGER");
+  ensureColumn(db, "credit_entries", "paid_now_paisa", "INTEGER");
+  ensureColumn(db, "credit_entries", "paid_now_method", "TEXT");
+  ensureColumn(db, "house_sessions", "paid_now_paisa", "INTEGER");
+  ensureColumn(db, "house_sessions", "paid_now_method", "TEXT");
+  ensureColumn(db, "house_sessions", "credit_amount_paisa", "INTEGER");
 }
 
 function seedPlatformOwnerOnly(db: NodeDatabaseSync) {

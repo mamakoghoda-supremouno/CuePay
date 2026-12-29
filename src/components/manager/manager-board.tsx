@@ -9,6 +9,7 @@ import {
   BellRing,
   BookOpen,
   Building2,
+  Calculator,
   CheckCircle2,
   Clock,
   Download,
@@ -17,11 +18,12 @@ import {
   KeyRound,
   LogOut,
   Monitor,
+  PanelLeft,
   QrCode,
   Radio,
   Smartphone,
+  SplitSquareHorizontal,
   Upload,
-  Vault,
   Volume2,
   VolumeX,
   Wallet,
@@ -35,10 +37,16 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Modal } from "@/components/ui/modal";
 import { ChangePasswordForm } from "@/components/manager/change-password-form";
+import { ClubSidebarPanel } from "@/components/manager/club-sidebar-panel";
 import { CreditKhataDrawer } from "@/components/manager/credit-khata-drawer";
+import { ExpensePnlDrawer } from "@/components/manager/expense-pnl-drawer";
 import { MenuBillingModal } from "@/components/manager/menu-billing-modal";
-import { EndGameRequestRow, PaymentQueueRow, TableCard } from "@/components/manager/table-card";
-import { VaultDrawer, type VaultTab } from "@/components/manager/vault-drawer";
+import {
+  EndGameRequestRow,
+  PaymentQueueRow,
+  TableCard,
+  type TableCardConfigPatch,
+} from "@/components/manager/table-card";
 import {
   calculateMenuSubtotalPaisa,
   calculatePayAsYouGoBill,
@@ -64,6 +72,7 @@ import {
   enableDevicePushNotifications,
   getDevicePushStatus,
   showLocalOsNotification,
+  triggerTestNotificationAndSound,
 } from "@/lib/push-client";
 import { playCuePayChime } from "@/lib/sound";
 import type {
@@ -72,6 +81,7 @@ import type {
   HouseConfig,
   LiveTableCardData,
   MenuBillItem,
+  PaidNowMethod,
   SettledBillRecord,
   SettlementMethod,
   TableBillingType,
@@ -195,6 +205,8 @@ function formatPaymentMethodLabel(method: SettlementMethod): string {
       return "Cash";
     case "credit":
       return "Credit / Khata";
+    case "split":
+      return "Split (Pay Now + Credit)";
   }
 }
 
@@ -208,11 +220,11 @@ function playSubtleChime(urgent = false) {
 const PaymentQrViewer = React.memo(function PaymentQrViewer({
   method,
   config,
-  onOpenVaultPaymentTab,
+  onOpenPaymentSetup,
 }: {
   method: PaymentQrMethod;
   config: HouseConfig;
-  onOpenVaultPaymentTab: () => void;
+  onOpenPaymentSetup: () => void;
 }) {
   const [imgFailed, setImgFailed] = useState(false);
   const mode = PAYMENT_QR_MODES.find((m) => m.method === method) || PAYMENT_QR_MODES[0];
@@ -234,10 +246,10 @@ const PaymentQrViewer = React.memo(function PaymentQrViewer({
           </p>
           <p className="text-xs text-slate-400 leading-relaxed">
             Upload your club&apos;s {mode.label} inside{" "}
-            <strong className="text-emerald-400">Manager&apos;s Vault → Payment QRs</strong> to display it here.
+            <strong className="text-emerald-400">Payment QRs</strong> in the left panel to display it here.
           </p>
         </div>
-        <Button size="sm" variant="secondary" onClick={onOpenVaultPaymentTab}>
+        <Button size="sm" variant="secondary" onClick={onOpenPaymentSetup}>
           <Upload className="h-3.5 w-3.5 text-emerald-400" /> Upload {mode.label}
         </Button>
       </div>
@@ -296,9 +308,11 @@ export function ManagerBoard({
   const [toasts, setToasts] = useState<Array<{ id: string; text: string; tone: "emerald" | "amber" | "rose" }>>([]);
 
   // Stable modal & drawer state (NEVER auto-dismissed by background snapshots or timer ticks)
-  const [vaultOpen, setVaultOpen] = useState(false);
-  const [vaultInitialTab, setVaultInitialTab] = useState<VaultTab>("pricing");
-  const [changePwOpen, setChangePwOpen] = useState(false);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [expenseDrawerOpen, setExpenseDrawerOpen] = useState(false);
+  const [alertsModalOpen, setAlertsModalOpen] = useState(false);
+  const [testingPush, setTestingPush] = useState(false);
+  const [accountModalOpen, setAccountModalOpen] = useState(false);
 
   // Customer Credit / Khata Drawer & Checkout state
   const [creditDrawerOpen, setCreditDrawerOpen] = useState(false);
@@ -310,7 +324,7 @@ export function ManagerBoard({
     customersWithDueCount: 0,
     totalPendingPaisa: 0,
   });
-  const [checkoutCreditOpen, setCheckoutCreditOpen] = useState(false);
+  const [checkoutTab, setCheckoutTab] = useState<"full" | "credit" | "split">("full");
   const [checkoutCreditBusy, setCheckoutCreditBusy] = useState(false);
   const [checkoutCreditError, setCheckoutCreditError] = useState<string | null>(null);
 
@@ -325,6 +339,12 @@ export function ManagerBoard({
     table: LiveTableCardData;
     settledMethod: SettlementMethod | null;
     settledCreditCustomer?: { id: string; name: string } | null;
+    settledSplitSummary?: {
+      totalBillPaisa: number;
+      paidNowPaisa: number;
+      paidNowMethod: PaidNowMethod;
+      creditAmountPaisa: number;
+    } | null;
   } | null>(null);
   const [selectedQrMethod, setSelectedQrMethod] = useState<PaymentQrMethod>("esewa");
   const settleModalRef = useRef(settleModal);
@@ -363,12 +383,14 @@ export function ManagerBoard({
   }, []);
 
   const closeAllOverlays = useCallback(() => {
-    setVaultOpen(false);
+    setMobileSidebarOpen(false);
+    setExpenseDrawerOpen(false);
+    setAlertsModalOpen(false);
+    setAccountModalOpen(false);
     setCreditDrawerOpen(false);
     setCreditDrawerCustomerId(null);
-    setCheckoutCreditOpen(false);
+    setCheckoutTab("full");
     setCheckoutCreditError(null);
-    setChangePwOpen(false);
     setQuickQrMethod(null);
     setMenuModalTableId(null);
     setSettleModal(null);
@@ -426,9 +448,14 @@ export function ManagerBoard({
   const openSettleForTable = useCallback(
     (table: LiveTableCardData) => {
       setSelectedQrMethod(pickDefaultQrMethod(dataRef.current?.config));
-      setCheckoutCreditOpen(false);
+      setCheckoutTab("full");
       setCheckoutCreditError(null);
-      setSettleModal({ table, settledMethod: null, settledCreditCustomer: null });
+      setSettleModal({
+        table,
+        settledMethod: null,
+        settledCreditCustomer: null,
+        settledSplitSummary: null,
+      });
     },
     [pickDefaultQrMethod]
   );
@@ -813,6 +840,23 @@ export function ManagerBoard({
           todayCashPaisa += amt;
         } else if (method === "credit") {
           todayCreditPaisa += amt;
+        } else if (method === "split") {
+          const paidNow =
+            typeof d.paidNowPaisa === "number" ? Math.max(0, Math.min(amt, d.paidNowPaisa)) : 0;
+          const creditPart =
+            typeof d.creditAmountPaisa === "number"
+              ? Math.max(0, d.creditAmountPaisa)
+              : Math.max(0, amt - paidNow);
+          todayCreditPaisa += creditPart;
+          const pnm = String(d.paidNowMethod || "cash");
+          if (pnm === "cash") {
+            todayCashPaisa += paidNow;
+          } else {
+            todayQrPaisa += paidNow;
+            if (pnm === "esewa") todayEsewaPaisa += paidNow;
+            else if (pnm === "khalti") todayKhaltiPaisa += paidNow;
+            else todayBankQrPaisa += paidNow;
+          }
         } else {
           todayQrPaisa += amt;
           if (method === "esewa") todayEsewaPaisa += amt;
@@ -1466,9 +1510,14 @@ export function ManagerBoard({
     async (
       method: SettlementMethod,
       creditPayload?: {
+        isSplit?: boolean;
+        paidNowPaisa?: number;
+        paidNowMethod?: PaidNowMethod;
         creditCustomerId?: string;
         newCustomerName?: string;
         newCustomerPhone?: string | null;
+        creditAuthorizedBy?: string | null;
+        creditNote?: string | null;
       }
     ) => {
       const prev = dataRef.current;
@@ -1480,9 +1529,25 @@ export function ManagerBoard({
       const amountPaisa = target.activeSession.currentAmountPaisa;
       const isCash = method === "cash";
       const isCredit = method === "credit";
+      const isSplit = method === "split";
+      const usesCreditFlow = isCredit || isSplit;
       const paidAtIso = new Date(getSyncedNow()).toISOString();
 
-      if (isCredit) {
+      const paidNowPaisa = isSplit
+        ? Math.max(0, Math.min(amountPaisa, Math.round(creditPayload?.paidNowPaisa ?? 0)))
+        : isCredit
+        ? 0
+        : amountPaisa;
+      const paidNowMethod: PaidNowMethod | null = isSplit
+        ? creditPayload?.paidNowMethod ?? "cash"
+        : null;
+      const creditAmountPaisa = isSplit
+        ? Math.max(0, amountPaisa - paidNowPaisa)
+        : isCredit
+        ? amountPaisa
+        : 0;
+
+      if (usesCreditFlow) {
         setCheckoutCreditBusy(true);
         setCheckoutCreditError(null);
       }
@@ -1515,30 +1580,73 @@ export function ManagerBoard({
         durationSeconds: target.activeSession.durationSeconds,
         finalAmountPaisa: amountPaisa,
         paymentMethod: method,
+        paidNowPaisa,
+        paidNowMethod,
+        creditAmountPaisa,
         paidAt: paidAtIso,
         settledByName: account.fullName || account.email || "Manager",
       };
 
+      const addCashPaisa = isCash
+        ? amountPaisa
+        : isSplit && paidNowMethod === "cash"
+        ? paidNowPaisa
+        : 0;
+      const addQrPaisa =
+        !isCash && !isCredit && !isSplit
+          ? amountPaisa
+          : isSplit && paidNowMethod && paidNowMethod !== "cash"
+          ? paidNowPaisa
+          : 0;
+      const addEsewaPaisa =
+        method === "esewa" ? amountPaisa : isSplit && paidNowMethod === "esewa" ? paidNowPaisa : 0;
+      const addKhaltiPaisa =
+        method === "khalti" ? amountPaisa : isSplit && paidNowMethod === "khalti" ? paidNowPaisa : 0;
+      const addBankQrPaisa =
+        method === "bank_qr" || method === "qr"
+          ? amountPaisa
+          : isSplit && paidNowMethod === "bank_qr"
+          ? paidNowPaisa
+          : 0;
+
       const optimisticSnap = recomputeSnapshotDerived(prev, nextTables);
       optimisticSnap.stats = {
         ...optimisticSnap.stats,
-        todayTotalPaisa: optimisticSnap.stats.todayTotalPaisa + (isCredit ? 0 : amountPaisa),
+        todayTotalPaisa: optimisticSnap.stats.todayTotalPaisa + addCashPaisa + addQrPaisa,
         todaySettledCount: optimisticSnap.stats.todaySettledCount + 1,
-        todayCashPaisa: optimisticSnap.stats.todayCashPaisa + (isCash ? amountPaisa : 0),
-        todayQrPaisa: optimisticSnap.stats.todayQrPaisa + (isCash || isCredit ? 0 : amountPaisa),
-        todayEsewaPaisa: optimisticSnap.stats.todayEsewaPaisa + (method === "esewa" ? amountPaisa : 0),
-        todayKhaltiPaisa: optimisticSnap.stats.todayKhaltiPaisa + (method === "khalti" ? amountPaisa : 0),
-        todayBankQrPaisa:
-          optimisticSnap.stats.todayBankQrPaisa + (method === "bank_qr" || method === "qr" ? amountPaisa : 0),
-        todayCreditPaisa: (optimisticSnap.stats.todayCreditPaisa ?? 0) + (isCredit ? amountPaisa : 0),
+        todayCashPaisa: optimisticSnap.stats.todayCashPaisa + addCashPaisa,
+        todayQrPaisa: optimisticSnap.stats.todayQrPaisa + addQrPaisa,
+        todayEsewaPaisa: optimisticSnap.stats.todayEsewaPaisa + addEsewaPaisa,
+        todayKhaltiPaisa: optimisticSnap.stats.todayKhaltiPaisa + addKhaltiPaisa,
+        todayBankQrPaisa: optimisticSnap.stats.todayBankQrPaisa + addBankQrPaisa,
+        todayCreditPaisa: (optimisticSnap.stats.todayCreditPaisa ?? 0) + creditAmountPaisa,
       };
       optimisticSnap.recentSettled = [optimisticSettledRecord, ...prev.recentSettled].slice(0, 30);
 
       inFlightTableIdsRef.current.add(target.id);
-      if (!isCredit) {
+      if (!usesCreditFlow) {
         commitDashboardSnapshot(optimisticSnap);
-        setSettleModal({ table: target, settledMethod: method, settledCreditCustomer: null });
+        setSettleModal({
+          table: target,
+          settledMethod: method,
+          settledCreditCustomer: null,
+          settledSplitSummary: null,
+        });
       }
+
+      const requestBody = {
+        method,
+        ...(isSplit ? { paidNowPaisa, paidNowMethod: paidNowMethod ?? "cash" } : {}),
+        ...(creditPayload?.creditCustomerId ? { creditCustomerId: creditPayload.creditCustomerId } : {}),
+        ...(creditPayload?.newCustomerName ? { newCustomerName: creditPayload.newCustomerName } : {}),
+        ...(creditPayload?.newCustomerPhone !== undefined
+          ? { newCustomerPhone: creditPayload.newCustomerPhone }
+          : {}),
+        ...(creditPayload?.creditAuthorizedBy !== undefined
+          ? { creditAuthorizedBy: creditPayload.creditAuthorizedBy }
+          : {}),
+        ...(creditPayload?.creditNote !== undefined ? { creditNote: creditPayload.creditNote } : {}),
+      };
 
       if (
         ((typeof navigator !== "undefined" && !navigator.onLine) || sessionId.startsWith("opt_")) &&
@@ -1548,26 +1656,29 @@ export function ManagerBoard({
           type: "settle_session",
           tableId: target.id,
           sessionId,
-          method,
-          ...(creditPayload?.creditCustomerId ? { creditCustomerId: creditPayload.creditCustomerId } : {}),
-          ...(creditPayload?.newCustomerName ? { newCustomerName: creditPayload.newCustomerName } : {}),
-          ...(creditPayload?.newCustomerPhone !== undefined
-            ? { newCustomerPhone: creditPayload.newCustomerPhone }
-            : {}),
+          ...requestBody,
         });
         setOfflineQueueCount(q.length);
         setIsOnline(false);
-        if (isCredit) {
+        if (usesCreditFlow) {
           commitDashboardSnapshot(optimisticSnap);
-          setCheckoutCreditOpen(false);
+          setCheckoutTab("full");
           setCheckoutCreditBusy(false);
           setSettleModal({
             table: target,
-            settledMethod: "credit",
+            settledMethod: method,
             settledCreditCustomer: {
               id: creditPayload?.creditCustomerId || "",
               name: creditPayload?.newCustomerName || "Customer",
             },
+            settledSplitSummary: isSplit
+              ? {
+                  totalBillPaisa: amountPaisa,
+                  paidNowPaisa,
+                  paidNowMethod: paidNowMethod ?? "cash",
+                  creditAmountPaisa,
+                }
+              : null,
           });
         }
         inFlightTableIdsRef.current.delete(target.id);
@@ -1580,35 +1691,41 @@ export function ManagerBoard({
         const res = await fetch(`/api/sessions/${sessionId}/settle`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            method,
-            ...(creditPayload?.creditCustomerId ? { creditCustomerId: creditPayload.creditCustomerId } : {}),
-            ...(creditPayload?.newCustomerName ? { newCustomerName: creditPayload.newCustomerName } : {}),
-            ...(creditPayload?.newCustomerPhone !== undefined
-              ? { newCustomerPhone: creditPayload.newCustomerPhone }
-              : {}),
-          }),
+          body: JSON.stringify(requestBody),
         });
         const json = await res.json();
         if (!res.ok) {
-          if (isCredit) {
+          if (usesCreditFlow) {
             setCheckoutCreditError(json.error || "Could not save to Credit / Khata");
           } else {
             commitDashboardSnapshot(prev);
-            setSettleModal({ table: target, settledMethod: null, settledCreditCustomer: null });
+            setSettleModal({
+              table: target,
+              settledMethod: null,
+              settledCreditCustomer: null,
+              settledSplitSummary: null,
+            });
           }
           pushToast(json.error || "Could not confirm payment", "rose");
           return;
         }
-        if (isCredit) {
+        if (usesCreditFlow) {
           const savedCustomer = json.creditCustomer as CreditCustomer | undefined;
           commitDashboardSnapshot(optimisticSnap);
-          setCheckoutCreditOpen(false);
+          setCheckoutTab("full");
           setSettleModal({
             table: target,
-            settledMethod: "credit",
+            settledMethod: method,
             settledCreditCustomer: savedCustomer
               ? { id: savedCustomer.id, name: savedCustomer.name }
+              : null,
+            settledSplitSummary: isSplit
+              ? {
+                  totalBillPaisa: amountPaisa,
+                  paidNowPaisa,
+                  paidNowMethod: paidNowMethod ?? "cash",
+                  creditAmountPaisa,
+                }
               : null,
           });
           void loadCreditCustomers();
@@ -1623,38 +1740,46 @@ export function ManagerBoard({
             type: "settle_session",
             tableId: target.id,
             sessionId,
-            method,
-            ...(creditPayload?.creditCustomerId ? { creditCustomerId: creditPayload.creditCustomerId } : {}),
-            ...(creditPayload?.newCustomerName ? { newCustomerName: creditPayload.newCustomerName } : {}),
-            ...(creditPayload?.newCustomerPhone !== undefined
-              ? { newCustomerPhone: creditPayload.newCustomerPhone }
-              : {}),
+            ...requestBody,
           });
           setOfflineQueueCount(q.length);
-          if (isCredit) {
+          if (usesCreditFlow) {
             commitDashboardSnapshot(optimisticSnap);
-            setCheckoutCreditOpen(false);
+            setCheckoutTab("full");
             setSettleModal({
               table: target,
-              settledMethod: "credit",
+              settledMethod: method,
               settledCreditCustomer: {
                 id: creditPayload?.creditCustomerId || "",
                 name: creditPayload?.newCustomerName || "Customer",
               },
+              settledSplitSummary: isSplit
+                ? {
+                    totalBillPaisa: amountPaisa,
+                    paidNowPaisa,
+                    paidNowMethod: paidNowMethod ?? "cash",
+                    creditAmountPaisa,
+                  }
+                : null,
             });
           }
           pushToast("Offline — payment saved on this device until internet returns.", "amber");
         } else {
-          if (isCredit) {
+          if (usesCreditFlow) {
             setCheckoutCreditError("Network error saving to Credit / Khata");
           } else {
             commitDashboardSnapshot(prev);
-            setSettleModal({ table: target, settledMethod: null, settledCreditCustomer: null });
+            setSettleModal({
+              table: target,
+              settledMethod: null,
+              settledCreditCustomer: null,
+              settledSplitSummary: null,
+            });
           }
           pushToast("Network error settling payment", "rose");
         }
       } finally {
-        if (isCredit) setCheckoutCreditBusy(false);
+        if (usesCreditFlow) setCheckoutCreditBusy(false);
         inFlightTableIdsRef.current.delete(target.id);
         setPendingSyncCount((c) => Math.max(0, c - 1));
       }
@@ -1955,28 +2080,29 @@ export function ManagerBoard({
     setEndTarget(table);
   }, []);
 
-  const handleOpenVault = useCallback((tab: VaultTab = "pricing") => {
-    setVaultInitialTab(tab);
-    setVaultOpen(true);
-  }, []);
-
-  const handleOpenVaultPaymentTab = useCallback(() => {
+  const handleOpenPaymentSetup = useCallback(() => {
     setQuickQrMethod(null);
     setSettleModal(null);
-    setVaultInitialTab("payment");
-    setVaultOpen(true);
+    setMobileSidebarOpen(true);
+    if (typeof window !== "undefined" && window.innerWidth >= 1024) {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
   }, []);
 
-  const handleCloseVault = useCallback(() => {
-    setVaultOpen(false);
+  const handleOpenCustomerKhata = useCallback((customerId: string) => {
+    setMobileSidebarOpen(false);
+    setCreditDrawerCustomerId(customerId);
+    setCreditDrawerOpen(true);
   }, []);
 
-  const handleVaultChanged = useCallback(() => {
-    void loadOverview();
-  }, [loadOverview]);
+  const handleOpenAllKhata = useCallback(() => {
+    setMobileSidebarOpen(false);
+    setCreditDrawerCustomerId(null);
+    setCreditDrawerOpen(true);
+  }, []);
 
-  // Apply confirmed Vault saves immediately to ManagerBoard state (zero refresh latency)
-  const handleVaultSnapshot = useCallback(
+  // Apply confirmed House Setup saves immediately to ManagerBoard state (zero refresh latency)
+  const handleConfigSnapshot = useCallback(
     (nextConfig: HouseConfig, nextTables: LiveTableCardData[]) => {
       setData((curr) => {
         if (!curr) return curr;
@@ -1995,7 +2121,7 @@ export function ManagerBoard({
   );
 
   // Immediately patch uploaded/removed Payment QR in ManagerBoard state (~16ms, zero re-fetch)
-  const handleVaultQrPatch = useCallback(
+  const handleQrPatch = useCallback(
     (slotKey: "esewaQrImage" | "khaltiQrImage" | "bankQrImage", value: string | null) => {
       setData((curr) =>
         curr
@@ -2012,6 +2138,34 @@ export function ManagerBoard({
     []
   );
 
+  // Direct On-Card Table Config Save (Name, Snooker/Pool mode, Rate/min or Rate/frame including 0)
+  const handleUpdateTableConfig = useCallback(
+    async (patch: TableCardConfigPatch) => {
+      setPendingSyncCount((c) => c + 1);
+      try {
+        const res = await fetch("/api/vault/table", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(patch),
+        });
+        const json = await res.json();
+        if (!res.ok) {
+          pushToast(json.error || "Could not update table settings.", "rose");
+          return;
+        }
+        if (json.config && json.tables) {
+          handleConfigSnapshot(json.config, json.tables);
+        }
+        pushToast("Table settings saved!", "emerald");
+      } catch {
+        pushToast("Network error saving table settings.", "rose");
+      } finally {
+        setPendingSyncCount((c) => Math.max(0, c - 1));
+      }
+    },
+    [handleConfigSnapshot, pushToast]
+  );
+
   const handleEnableHeaderNotifications = useCallback(async () => {
     setNotifBusy(true);
     try {
@@ -2020,6 +2174,16 @@ export function ManagerBoard({
       pushToast(res.message, res.ok ? "emerald" : "amber");
     } finally {
       setNotifBusy(false);
+    }
+  }, [pushToast]);
+
+  const handleTestNotification = useCallback(async () => {
+    setTestingPush(true);
+    try {
+      const res = await triggerTestNotificationAndSound();
+      pushToast(res.message, res.ok ? "emerald" : "amber");
+    } finally {
+      setTestingPush(false);
     }
   }, [pushToast]);
 
@@ -2083,18 +2247,33 @@ export function ManagerBoard({
         ))}
       </div>
 
-      {/* Top Header */}
+      {/* Top Navigation Bar (Clean, Compact, Plain-Language) */}
       <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-slate-950/95">
-        <div className="mx-auto flex min-h-16 max-w-7xl flex-wrap items-center justify-between gap-2 px-3 sm:px-6 lg:px-8 py-2">
+        <div className="mx-auto flex min-h-16 max-w-[1440px] flex-wrap items-center justify-between gap-2 px-3 sm:px-6 lg:px-8 py-2">
           <div className="flex items-center gap-2.5 min-w-0">
-            <BrandLogo href="/" subtitle="All-purpose app for snooker and pool houses" />
+            {/* Mobile collapsible Left Panel toggle */}
+            {!tvMode && (
+              <Button
+                size="icon"
+                variant="secondary"
+                className="lg:hidden h-9 w-9 shrink-0"
+                onClick={() => setMobileSidebarOpen(true)}
+                title="Open House Setup, Payment QRs & Credit Summary"
+                aria-label="Open House Setup panel"
+              >
+                <PanelLeft className="h-4 w-4 text-emerald-400" />
+              </Button>
+            )}
+
+            <BrandLogo href="/" subtitle={data.config.clubName || "Snooker & Pool House"} />
+
             {!isOnline ? (
               <span
                 className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-200"
                 title="Offline — unsynced bills stay only on this device until internet returns"
               >
                 <WifiOff className="h-3 w-3 shrink-0" />
-                <span>Offline — saved on this device</span>
+                <span>Offline</span>
               </span>
             ) : (
               <span
@@ -2120,359 +2299,354 @@ export function ManagerBoard({
             {/* Install CuePay PWA button (shown when browser supports installation) */}
             <InstallCuePayButton />
 
-            {/* 3-Mode Theme Switcher (Dark / Gray / Light) */}
-            <ThemeSwitcher compact />
-
-            {/* Enable Device Push Notifications button (user-triggered only, never auto-spams) */}
-            {!tvMode && (
-              <Button
-                size="sm"
-                variant={notifEnabled ? "ghost" : "secondary"}
-                disabled={notifBusy}
-                onClick={handleEnableHeaderNotifications}
-                className={
-                  notifEnabled
-                    ? "text-emerald-300"
-                    : "border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
-                }
-                title={
-                  notifEnabled
-                    ? "Device notifications enabled (click to re-sync)"
-                    : "Enable OS push notifications with sound when a player ends a game"
-                }
-              >
-                {notifEnabled ? (
-                  <BellRing className="h-4 w-4 text-emerald-400" />
-                ) : (
-                  <Bell className="h-4 w-4 text-amber-300" />
-                )}
-                <span className="hidden sm:inline">
-                  {notifBusy
-                    ? "Enabling..."
-                    : notifEnabled
-                    ? "Alerts On"
-                    : "Enable Notifications"}
-                </span>
-              </Button>
-            )}
-
-            <Button
-              size="icon"
-              variant="ghost"
-              onClick={() => setSoundOn((v) => !v)}
-              title={soundOn ? "Mute notification chime" : "Enable notification chime"}
-              aria-label="Toggle notification chime"
-            >
-              {soundOn ? (
-                <Volume2 className="h-4 w-4 text-emerald-400" />
-              ) : (
-                <VolumeX className="h-4 w-4 text-slate-500" />
-              )}
-            </Button>
-
-            <Button
-              size="sm"
-              variant={tvMode ? "default" : "ghost"}
-              onClick={() => setTvMode((v) => !v)}
-              className="hidden md:inline-flex"
-              title="Toggle large TV / Mirror view"
-            >
-              <Monitor className="h-4 w-4" />
-              {tvMode ? "Exit TV" : "TV"}
-            </Button>
-
-            {!tvMode && (
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => setHistoryOpen(true)}
-                className="hidden sm:inline-flex"
-              >
-                <History className="h-4 w-4" /> Settled ({data.stats.todaySettledCount})
-              </Button>
-            )}
-
-            {/* Always-accessible Change Password button */}
-            {!tvMode && (
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => setChangePwOpen(true)}
-                title="Change account password"
-              >
-                <KeyRound className="h-4 w-4 text-slate-300" />
-                <span className="hidden lg:inline">Password</span>
-              </Button>
-            )}
-
-            {/* Right-Side Credit / Khata Button */}
+            {/* Credit / Khata Button with Due Count Badge */}
             {!tvMode && (
               <Button
                 size="sm"
                 variant="secondary"
                 className="border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
-                onClick={() => {
-                  setCreditDrawerCustomerId(null);
-                  setCreditDrawerOpen(true);
-                }}
-                title="Open Customer Credit / Khata Ledger"
+                onClick={handleOpenAllKhata}
+                title="Open Customer Credit / Khata Directory"
               >
                 <BookOpen className="h-4 w-4 text-amber-300" />
                 <span>Credit / Khata</span>
-                {creditSummary.totalPendingPaisa > 0 && (
-                  <span className="ml-0.5 rounded-full bg-amber-500/25 px-1.5 py-0.5 text-[10px] font-bold font-mono text-amber-200 tabular-nums">
-                    {formatNpr(creditSummary.totalPendingPaisa)}
+                {creditSummary.customersWithDueCount > 0 && (
+                  <span className="ml-0.5 rounded-full bg-amber-500/25 px-1.5 py-0.5 text-[10px] font-bold text-amber-200 tabular-nums">
+                    {creditSummary.customersWithDueCount} due
                   </span>
                 )}
               </Button>
             )}
 
-            {/* Top-Right Manager's Vault Button (No PIN required) */}
-            <Button
-              size="sm"
-              variant="secondary"
-              className="border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20"
-              onClick={() => handleOpenVault("pricing")}
-            >
-              <Vault className="h-4 w-4" />
-              <span>Manager&apos;s Vault</span>
-            </Button>
+            {/* Expense Tracker & P&L Button */}
+            {!tvMode && (
+              <Button
+                size="sm"
+                variant="secondary"
+                className="border-emerald-500/35 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20"
+                onClick={() => setExpenseDrawerOpen(true)}
+                title="Open Expense Tracker & Profit/Loss Manager"
+              >
+                <Calculator className="h-4 w-4 text-emerald-400" />
+                <span className="hidden sm:inline">Expense Tracker &amp; P&amp;L</span>
+                <span className="sm:hidden">P&amp;L</span>
+              </Button>
+            )}
 
-            <Button
-              size="icon"
-              variant="ghost"
-              onClick={handleSignOut}
-              title={`Sign out (${account.email || account.fullName})`}
-              aria-label="Sign out"
-            >
-              <LogOut className="h-4 w-4 text-slate-400" />
-            </Button>
+            {/* Alerts Button (Push Notifications & Sound) */}
+            {!tvMode && (
+              <Button
+                size="sm"
+                variant={notifEnabled ? "ghost" : "secondary"}
+                onClick={() => setAlertsModalOpen(true)}
+                className={
+                  notifEnabled
+                    ? "text-emerald-300"
+                    : "border-sky-500/35 bg-sky-500/10 text-sky-200 hover:bg-sky-500/20"
+                }
+                title="Push Notifications, Alerts & Sound"
+              >
+                {notifEnabled ? (
+                  <BellRing className="h-4 w-4 text-emerald-400" />
+                ) : (
+                  <Bell className="h-4 w-4 text-sky-300" />
+                )}
+                <span>Alerts</span>
+              </Button>
+            )}
+
+            {/* Password / Account Button */}
+            {tvMode ? (
+              <Button size="sm" variant="default" onClick={() => setTvMode(false)}>
+                <Monitor className="h-4 w-4" /> Exit TV
+              </Button>
+            ) : (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => setAccountModalOpen(true)}
+                title="Change Password, Theme, Settled History & Sign Out"
+              >
+                <KeyRound className="h-4 w-4 text-slate-300" />
+                <span className="hidden sm:inline">Password / Account</span>
+                <span className="sm:hidden">Account</span>
+              </Button>
+            )}
           </div>
         </div>
       </header>
 
-      {/* Main Content */}
-      <main className="flex-1 mx-auto w-full max-w-7xl px-3 sm:px-6 lg:px-8 py-5 sm:py-6 space-y-5 sm:space-y-6">
-        {/* Offline Mode Notice (only shown when offline or unsynced items remain on device) */}
-        {(!isOnline || offlineQueueCount > 0) && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
-            <div className="flex items-center gap-2">
-              <WifiOff className="h-4 w-4 shrink-0 text-amber-300" />
-              <span>
-                <strong>Offline — saved on this device.</strong> Timers, Pool frame counters, and Menu Billing keep working smoothly. Unsynced bills stay only on this device until internet returns
-                {offlineQueueCount > 0 ? ` (${offlineQueueCount} pending)` : ""}.
-              </span>
-            </div>
-          </div>
-        )}
-
-        {/* Subtle Staff Identity, Quick Payment QR Triggers & Trial/Paid Status Strip */}
-        {!tvMode && (
-          <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="rounded-md bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 font-semibold text-emerald-300 capitalize">
-                {account.role}
-              </span>
-              <span className="text-slate-300 font-medium">{data.config.clubName}</span>
-              {data.config.clubName === "My Snooker Club" && (
-                <button
-                  type="button"
-                  onClick={() => handleOpenVault("pricing")}
-                  className="text-emerald-400 hover:underline font-medium"
-                >
-                  (Set club name in Vault)
-                </button>
-              )}
-              {account.email && <span className="text-slate-500 hidden sm:inline">• {account.email}</span>}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {/* Instant Payment QR Pop-Up Buttons (eSewa QR, Khalti QR, Bank QR) */}
-              <div className="flex flex-wrap items-center gap-1.5">
-                {PAYMENT_QR_MODES.map((m) => {
-                  const Icon = m.icon;
-                  const uploaded = Boolean(data.config[m.configKey]);
-                  return (
-                    <button
-                      key={m.method}
-                      type="button"
-                      onClick={() => setQuickQrMethod(m.method)}
-                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors ${
-                        quickQrMethod === m.method
-                          ? m.activeClass
-                          : uploaded
-                          ? m.idleClass
-                          : "border-slate-800 bg-slate-900/80 text-slate-400 hover:border-slate-700 hover:text-slate-200"
-                      }`}
-                      title={`Display ${m.label}`}
-                    >
-                      <Icon className="h-3.5 w-3.5" />
-                      {m.shortLabel}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {trialStatusText && (
-                <span
-                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-semibold ${
-                    account.subscriptionTier === "trial"
-                      ? "border-amber-500/35 bg-amber-500/10 text-amber-300"
-                      : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                  }`}
-                >
-                  <Clock className="h-3 w-3" />
-                  {trialStatusText}
-                </span>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* Compact Summary Strip */}
-        {!tvMode && (
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-            <Card className="p-4">
-              <div className="text-xs text-slate-400">Live Tables</div>
-              <div className="mt-1 flex items-baseline gap-2">
-                <span className="text-2xl font-bold text-white tabular-nums">{data.stats.activeTables}</span>
-                <span className="text-xs text-slate-400">
-                  active • {data.stats.availableTables} free / {data.stats.totalTables} total
-                </span>
-              </div>
-            </Card>
-
-            <Card className={`p-4 ${data.stats.queuedTables > 0 ? "border-amber-500/50 bg-amber-500/5" : ""}`}>
-              <div className="text-xs text-slate-400">Awaiting Payment (Queued)</div>
-              <div className="mt-1 flex items-baseline gap-2">
-                <span className="text-2xl font-bold text-amber-300 tabular-nums">
-                  {formatNpr(data.stats.queuedTotalPaisa)}
-                </span>
-                <span className="text-xs text-amber-200/80">
-                  {data.stats.queuedTables} {data.stats.queuedTables === 1 ? "table" : "tables"}
-                </span>
-              </div>
-            </Card>
-
-            <Card className="p-4">
-              <div className="text-xs text-slate-400">Today&apos;s Collected</div>
-              <div className="mt-1 text-2xl font-bold text-emerald-400 tabular-nums">
-                {formatNpr(data.stats.todayTotalPaisa)}
-              </div>
-              <div className="text-xs text-slate-500">
-                Cash {formatNpr(data.stats.todayCashPaisa)} • Digital/QR {formatNpr(data.stats.todayQrPaisa)}
-              </div>
-            </Card>
-
-            <Card className="p-4">
-              <div className="text-xs text-slate-400">Club Tables</div>
-              <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                <span className="text-xl sm:text-2xl font-bold text-white tabular-nums">
-                  {snookerCount} Snooker
-                </span>
-                <span className="text-xs text-sky-300 font-semibold">
-                  • {poolCount} Pool
-                </span>
-              </div>
-              <div className="text-[11px] text-slate-500 mt-0.5">
-                Configure per-table rates in Manager&apos;s Vault
-              </div>
-            </Card>
-          </div>
-        )}
-
-        {/* Prominent Anti-Fraud End-Game Approval Banner */}
-        {data.endGameRequests && data.endGameRequests.length > 0 && (
-          <div className="rounded-2xl border-2 border-rose-500/70 bg-rose-500/15 p-4 sm:p-5 space-y-3">
-            <div className="flex items-center gap-2 text-sm font-bold text-rose-200">
-              <AlertTriangle className="h-4 w-4 text-rose-400" />
-              End Game Requests ({data.endGameRequests.length}) — Timer stays running until Manager or Waiter confirms
-            </div>
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              {data.endGameRequests.map((t) => (
-                <EndGameRequestRow
-                  key={t.id}
-                  table={t}
-                  onApprove={handleApproveEndGame}
-                  onDismiss={handleDismissEndRequest}
-                />
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* Persistent Awaiting Payment Queue Banner */}
-        {data.queuedBills.length > 0 && (
-          <div className="rounded-2xl border border-amber-500/45 bg-amber-500/10 p-4 sm:p-5 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-sm font-bold text-amber-300">
-                <Clock className="h-4 w-4" />
-                Payment Queue ({data.queuedBills.length}) — Manager or Waiter can settle via uploaded QR or Cash
-              </div>
-            </div>
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              {data.queuedBills.map((t) => (
-                <PaymentQueueRow key={t.id} table={t} onAcceptPay={openSettleForTable} />
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* Optional Mode Filter Strip when club has both Snooker & Pool tables */}
-        {!tvMode && snookerCount > 0 && poolCount > 0 && (
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              size="sm"
-              variant={modeFilter === "all" ? "default" : "secondary"}
-              onClick={() => setModeFilter("all")}
-            >
-              All Tables ({data.tables.length})
-            </Button>
-            <Button
-              size="sm"
-              variant={modeFilter === "snooker" ? "default" : "secondary"}
-              onClick={() => setModeFilter("snooker")}
-            >
-              Snooker ({snookerCount})
-            </Button>
-            <Button
-              size="sm"
-              variant={modeFilter === "pool" ? "default" : "secondary"}
-              onClick={() => setModeFilter("pool")}
-            >
-              Pool ({poolCount})
-            </Button>
-          </div>
-        )}
-
-        {/* Clean Responsive Live Table Grid (Memoized cards + isolated live timer leaves) */}
+      {/* Mobile Collapsible Left Sidebar Drawer */}
+      {mobileSidebarOpen && !tvMode && (
         <div
-          className={`grid gap-4 sm:gap-5 ${
-            tvMode
-              ? "grid-cols-1 sm:grid-cols-2 xl:grid-cols-3"
-              : "grid-cols-1 sm:grid-cols-2 lg:grid-cols-3"
-          }`}
+          className="fixed inset-0 z-50 flex lg:hidden bg-slate-950/75"
+          role="dialog"
+          aria-modal="true"
         >
-          {visibleTables.map((t) => (
-            <TableCard
-              key={t.id}
-              table={t}
-              tvMode={tvMode}
-              onStart={handleStartFromManager}
-              onApproveEndGame={handleApproveEndGame}
-              onDismissEndRequest={handleDismissEndRequest}
-              onOpenEndModal={handleOpenEndModal}
-              onOpenSettleModal={openSettleForTable}
-              onOpenMenuModal={handleOpenMenuModal}
-              onShowQr={showTableQr}
-              onAdjustPlayers={handleAdjustPlayers}
-              onAdjustFrames={handleAdjustFrames}
+          <aside className="relative z-10 flex h-full w-full max-w-sm flex-col border-r border-slate-800 bg-slate-900 p-4 overflow-y-auto shadow-xl">
+            <ClubSidebarPanel
+              config={data.config}
+              creditCustomers={creditCustomers}
+              onConfigSnapshot={handleConfigSnapshot}
+              onQrPatch={handleQrPatch}
+              onShowQuickQr={(m) => {
+                setMobileSidebarOpen(false);
+                setQuickQrMethod(m);
+              }}
+              onOpenCustomerKhata={handleOpenCustomerKhata}
+              onOpenAllKhata={handleOpenAllKhata}
+              onNotify={pushToast}
+              onCloseMobile={() => setMobileSidebarOpen(false)}
             />
-          ))}
+          </aside>
         </div>
-      </main>
+      )}
 
-      {/* Menu Billing Pop-Up (Manual Close Only via × or Done — Zero Flickering) */}
+      {/* Main Two-Column Content: Left Panel (Desktop) + Main Table Board */}
+      <div className="flex-1 mx-auto w-full max-w-[1440px] px-3 sm:px-6 lg:px-8 py-5 sm:py-6 flex flex-col lg:flex-row gap-6 items-start">
+        {/* Desktop Always-Visible Left Sidebar Panel */}
+        {!tvMode && (
+          <aside className="hidden lg:block w-80 xl:w-[340px] shrink-0 sticky top-20">
+            <ClubSidebarPanel
+              config={data.config}
+              creditCustomers={creditCustomers}
+              onConfigSnapshot={handleConfigSnapshot}
+              onQrPatch={handleQrPatch}
+              onShowQuickQr={(m) => setQuickQrMethod(m)}
+              onOpenCustomerKhata={handleOpenCustomerKhata}
+              onOpenAllKhata={handleOpenAllKhata}
+              onNotify={pushToast}
+            />
+          </aside>
+        )}
+
+        {/* Right / Main Table Grid Column */}
+        <main className="flex-1 min-w-0 w-full space-y-5">
+          {/* Offline Mode Notice */}
+          {(!isOnline || offlineQueueCount > 0) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
+              <div className="flex items-center gap-2">
+                <WifiOff className="h-4 w-4 shrink-0 text-amber-300" />
+                <span>
+                  <strong>Offline — saved on this device.</strong> Timers, Pool frame counters, and Menu Billing keep working smoothly. Unsynced bills stay only on this device until internet returns
+                  {offlineQueueCount > 0 ? ` (${offlineQueueCount} pending)` : ""}.
+                </span>
+              </div>
+            </div>
+          )}
+
+          {/* Subtle Club Status & Quick Payment QR Triggers Strip */}
+          {!tvMode && (
+            <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded-md bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 font-semibold text-emerald-300 capitalize">
+                  {account.role}
+                </span>
+                <span className="text-slate-200 font-semibold">{data.config.clubName}</span>
+                {account.email && <span className="text-slate-500 hidden sm:inline">• {account.email}</span>}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {PAYMENT_QR_MODES.map((m) => {
+                    const Icon = m.icon;
+                    const uploaded = Boolean(data.config[m.configKey]);
+                    return (
+                      <button
+                        key={m.method}
+                        type="button"
+                        onClick={() => setQuickQrMethod(m.method)}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors ${
+                          quickQrMethod === m.method
+                            ? m.activeClass
+                            : uploaded
+                            ? m.idleClass
+                            : "border-slate-800 bg-slate-900/80 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                        }`}
+                        title={`Display ${m.label}`}
+                      >
+                        <Icon className="h-3.5 w-3.5" />
+                        {m.shortLabel}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {trialStatusText && (
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-semibold ${
+                      account.subscriptionTier === "trial"
+                        ? "border-amber-500/35 bg-amber-500/10 text-amber-300"
+                        : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                    }`}
+                  >
+                    <Clock className="h-3 w-3" />
+                    {trialStatusText}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Compact Summary Strip */}
+          {!tvMode && (
+            <div className="grid grid-cols-2 xl:grid-cols-4 gap-3">
+              <Card className="p-4">
+                <div className="text-xs text-slate-400">Live Tables</div>
+                <div className="mt-1 flex items-baseline gap-2">
+                  <span className="text-2xl font-bold text-white tabular-nums">{data.stats.activeTables}</span>
+                  <span className="text-xs text-slate-400">
+                    active • {data.stats.availableTables} free / {data.stats.totalTables} total
+                  </span>
+                </div>
+              </Card>
+
+              <Card className={`p-4 ${data.stats.queuedTables > 0 ? "border-amber-500/50 bg-amber-500/5" : ""}`}>
+                <div className="text-xs text-slate-400">Awaiting Payment</div>
+                <div className="mt-1 flex items-baseline gap-2">
+                  <span className="text-2xl font-bold text-amber-300 tabular-nums">
+                    {formatNpr(data.stats.queuedTotalPaisa)}
+                  </span>
+                  <span className="text-xs text-amber-200/80">
+                    {data.stats.queuedTables} {data.stats.queuedTables === 1 ? "table" : "tables"}
+                  </span>
+                </div>
+              </Card>
+
+              <Card className="p-4">
+                <div className="text-xs text-slate-400">Today&apos;s Collected</div>
+                <div className="mt-1 text-2xl font-bold text-emerald-400 tabular-nums">
+                  {formatNpr(data.stats.todayTotalPaisa)}
+                </div>
+                <div className="text-xs text-slate-500">
+                  Cash {formatNpr(data.stats.todayCashPaisa)} • QR {formatNpr(data.stats.todayQrPaisa)}
+                </div>
+              </Card>
+
+              <Card className="p-4">
+                <div className="text-xs text-slate-400">Club Tables</div>
+                <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                  <span className="text-xl font-bold text-white tabular-nums">
+                    {snookerCount} Snooker
+                  </span>
+                  <span className="text-xs text-sky-300 font-semibold">• {poolCount} Pool</span>
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  Edit type &amp; rates directly on each card
+                </div>
+              </Card>
+            </div>
+          )}
+
+          {/* Prominent Anti-Fraud End-Game Approval Banner */}
+          {data.endGameRequests && data.endGameRequests.length > 0 && (
+            <div className="rounded-2xl border-2 border-rose-500/70 bg-rose-500/15 p-4 sm:p-5 space-y-3">
+              <div className="flex items-center gap-2 text-sm font-bold text-rose-200">
+                <AlertTriangle className="h-4 w-4 text-rose-400" />
+                End Game Requests ({data.endGameRequests.length}) — Timer stays running until Manager or Waiter confirms
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                {data.endGameRequests.map((t) => (
+                  <EndGameRequestRow
+                    key={t.id}
+                    table={t}
+                    onApprove={handleApproveEndGame}
+                    onDismiss={handleDismissEndRequest}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Persistent Awaiting Payment Queue Banner */}
+          {data.queuedBills.length > 0 && (
+            <div className="rounded-2xl border border-amber-500/45 bg-amber-500/10 p-4 sm:p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-bold text-amber-300">
+                  <Clock className="h-4 w-4" />
+                  Payment Queue ({data.queuedBills.length}) — Settle via Cash, QR, Credit / Khata, or Split
+                </div>
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                {data.queuedBills.map((t) => (
+                  <PaymentQueueRow key={t.id} table={t} onAcceptPay={openSettleForTable} />
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Mode Filter Strip & Settled History shortcut */}
+          {!tvMode && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {snookerCount > 0 && poolCount > 0 && (
+                  <>
+                    <Button
+                      size="sm"
+                      variant={modeFilter === "all" ? "default" : "secondary"}
+                      onClick={() => setModeFilter("all")}
+                    >
+                      All Tables ({data.tables.length})
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant={modeFilter === "snooker" ? "default" : "secondary"}
+                      onClick={() => setModeFilter("snooker")}
+                    >
+                      Snooker ({snookerCount})
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant={modeFilter === "pool" ? "default" : "secondary"}
+                      onClick={() => setModeFilter("pool")}
+                    >
+                      Pool ({poolCount})
+                    </Button>
+                  </>
+                )}
+              </div>
+
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => setHistoryOpen(true)}
+                className="text-xs text-slate-300"
+              >
+                <History className="h-3.5 w-3.5" /> Settled Today ({data.stats.todaySettledCount})
+              </Button>
+            </div>
+          )}
+
+          {/* Clean Responsive Live Table Grid with On-Card Mode, Rate & QR Controls */}
+          <div
+            className={`grid gap-4 sm:gap-5 ${
+              tvMode
+                ? "grid-cols-1 sm:grid-cols-2 xl:grid-cols-3"
+                : "grid-cols-1 md:grid-cols-2 2xl:grid-cols-3"
+            }`}
+          >
+            {visibleTables.map((t) => (
+              <TableCard
+                key={t.id}
+                table={t}
+                tvMode={tvMode}
+                onStart={handleStartFromManager}
+                onApproveEndGame={handleApproveEndGame}
+                onDismissEndRequest={handleDismissEndRequest}
+                onOpenEndModal={handleOpenEndModal}
+                onOpenSettleModal={openSettleForTable}
+                onOpenMenuModal={handleOpenMenuModal}
+                onShowQr={showTableQr}
+                onAdjustPlayers={handleAdjustPlayers}
+                onAdjustFrames={handleAdjustFrames}
+                onUpdateTableConfig={handleUpdateTableConfig}
+              />
+            ))}
+          </div>
+        </main>
+      </div>
+
+      {/* Menu Billing Pop-Up (Manual Close Only via × or Done) */}
       <MenuBillingModal
         open={Boolean(menuModalTable)}
         table={menuModalTable}
@@ -2480,7 +2654,7 @@ export function ManagerBoard({
         onSaveMenuItems={handleSaveMenuItems}
       />
 
-      {/* Customer Credit / Khata Slide-Over Drawer (Manual Close Only via ×) */}
+      {/* Customer Credit / Khata Slide-Over Drawer */}
       <CreditKhataDrawer
         open={creditDrawerOpen}
         clubName={data.config.clubName}
@@ -2488,21 +2662,136 @@ export function ManagerBoard({
         onClose={() => {
           setCreditDrawerOpen(false);
           setCreditDrawerCustomerId(null);
+          void loadCreditCustomers();
         }}
         onSummaryChange={setCreditSummary}
       />
 
-      {/* Manager's Vault Drawer (No PIN Lock Inside, Manual Close Only via ×) */}
-      <VaultDrawer
-        open={vaultOpen}
-        initialTab={vaultInitialTab}
-        initialConfig={data.config}
-        initialTables={data.tables}
-        onClose={handleCloseVault}
-        onChanged={handleVaultChanged}
-        onVaultSnapshot={handleVaultSnapshot}
-        onQrPatch={handleVaultQrPatch}
+      {/* Expense Tracker & P&L Slide-Over Drawer */}
+      <ExpensePnlDrawer
+        open={expenseDrawerOpen}
+        onClose={() => setExpenseDrawerOpen(false)}
+        onOpenCustomerKhata={handleOpenCustomerKhata}
       />
+
+      {/* Alerts & Push Notifications Modal */}
+      <Modal
+        open={alertsModalOpen}
+        onClose={() => setAlertsModalOpen(false)}
+        title="Alerts & Sound Notifications"
+        description="Get instant high-priority alerts with sound when players start or request to end a game."
+        className="max-w-md"
+      >
+        <div className="space-y-4">
+          <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-4 flex items-center justify-between gap-3">
+            <div>
+              <div className="text-sm font-bold text-white">Device Push Notifications</div>
+              <div className="text-xs text-slate-400">
+                {notifEnabled
+                  ? "Enabled and subscribed on this device."
+                  : "Not enabled yet on this device."}
+              </div>
+            </div>
+            <span
+              className={`rounded-full px-2.5 py-0.5 text-xs font-bold ${
+                notifEnabled
+                  ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/35"
+                  : "bg-amber-500/15 text-amber-300 border border-amber-500/35"
+              }`}
+            >
+              {notifEnabled ? "Active" : "Off"}
+            </span>
+          </div>
+
+          <div className="grid gap-2 sm:grid-cols-2">
+            <Button
+              disabled={notifBusy}
+              onClick={() => void handleEnableHeaderNotifications()}
+            >
+              <BellRing className="h-4 w-4" />
+              {notifBusy ? "Enabling..." : notifEnabled ? "Re-subscribe Alerts" : "Enable Alerts"}
+            </Button>
+
+            <Button
+              variant="secondary"
+              disabled={testingPush}
+              onClick={() => void handleTestNotification()}
+            >
+              <Volume2 className="h-4 w-4 text-emerald-400" />
+              {testingPush ? "Testing..." : "Test Sound & Alert"}
+            </Button>
+          </div>
+
+          <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/60 px-4 py-3">
+            <div className="text-xs font-semibold text-slate-200">In-App Notification Chime</div>
+            <Button size="sm" variant="secondary" onClick={() => setSoundOn((v) => !v)}>
+              {soundOn ? (
+                <>
+                  <Volume2 className="h-3.5 w-3.5 text-emerald-400" /> Sound On
+                </>
+              ) : (
+                <>
+                  <VolumeX className="h-3.5 w-3.5 text-slate-400" /> Muted
+                </>
+              )}
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Password & Account Modal */}
+      <Modal
+        open={accountModalOpen}
+        onClose={() => setAccountModalOpen(false)}
+        title="Password & Account"
+        description={`Signed in as ${account.email || account.fullName} (${data.config.clubName})`}
+        className="max-w-md"
+      >
+        <div className="space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/75 p-3">
+            <span className="text-xs font-semibold text-slate-300">Appearance Theme</span>
+            <ThemeSwitcher compact />
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              className="flex-1"
+              onClick={() => {
+                setAccountModalOpen(false);
+                setTvMode((v) => !v);
+              }}
+            >
+              <Monitor className="h-4 w-4" /> {tvMode ? "Exit TV Mode" : "Large TV View"}
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              className="flex-1"
+              onClick={() => {
+                setAccountModalOpen(false);
+                setHistoryOpen(true);
+              }}
+            >
+              <History className="h-4 w-4" /> Settled Bills
+            </Button>
+          </div>
+
+          <div className="border-t border-slate-800 pt-4">
+            <div className="text-xs font-bold uppercase tracking-wider text-slate-400 mb-3">
+              Change Password
+            </div>
+            <ChangePasswordForm />
+          </div>
+
+          <div className="border-t border-slate-800 pt-4">
+            <Button variant="destructive" className="w-full" onClick={handleSignOut}>
+              <LogOut className="h-4 w-4" /> Sign Out
+            </Button>
+          </div>
+        </div>
+      </Modal>
 
       {/* Standalone Quick Payment QR Pop-Up Modal (Manual Close Only via ×) */}
       <Modal
@@ -2536,29 +2825,18 @@ export function ManagerBoard({
             <PaymentQrViewer
               method={quickQrMethod}
               config={data.config}
-              onOpenVaultPaymentTab={handleOpenVaultPaymentTab}
+              onOpenPaymentSetup={handleOpenPaymentSetup}
             />
           </div>
         )}
       </Modal>
 
-      {/* Always-Accessible Change Password Modal (Manual Close Only via ×) */}
-      <Modal
-        open={changePwOpen}
-        onClose={() => setChangePwOpen(false)}
-        title="Change Account Password"
-        description="Verify your current password and choose a new private password. Your session stays active."
-        className="max-w-md"
-      >
-        <ChangePasswordForm />
-      </Modal>
-
-      {/* Shared Manager & Waiter Payment Acceptance Modal (Manual Close Only via × — Zero Flickering) */}
+      {/* Shared Manager & Waiter Payment Acceptance Modal (Paid in Full / Full Credit / Split Payment) */}
       <Modal
         open={Boolean(settleModal)}
         onClose={() => setSettleModal(null)}
         title={settleModal ? `Checkout & Payment — ${settleModal.table.name}` : "Checkout & Payment"}
-        description="Review the itemized bill below. Switch payment QR modes freely — closes only via ×."
+        description="Choose Paid in Full, Full Credit (Khata), or Split Payment (Pay Now + Credit). Closes only via ×."
         className="max-w-xl"
       >
         {settleModal?.table.activeSession && (
@@ -2566,14 +2844,31 @@ export function ManagerBoard({
             {settleModal.settledMethod ? (
               <div className="rounded-2xl border border-emerald-500/45 bg-emerald-500/15 p-6 text-center space-y-3">
                 <CheckCircle2 className="h-12 w-12 text-emerald-400 mx-auto" />
-                <div className="space-y-1">
+                <div className="space-y-1.5">
                   <h3 className="text-lg font-bold text-white">
-                    {settleModal.settledMethod === "credit"
+                    {settleModal.settledMethod === "split"
+                      ? "Split Payment Recorded!"
+                      : settleModal.settledMethod === "credit"
                       ? "Saved to Credit / Khata!"
                       : "Payment Confirmed!"}
                   </h3>
-                  <p className="text-xs text-emerald-200">
-                    {settleModal.settledMethod === "credit" ? (
+                  <p className="text-xs text-emerald-200 leading-relaxed">
+                    {settleModal.settledMethod === "split" && settleModal.settledSplitSummary ? (
+                      <>
+                        {settleModal.table.name} total bill{" "}
+                        <strong>{formatNpr(settleModal.settledSplitSummary.totalBillPaisa)}</strong>: collected{" "}
+                        <strong>
+                          {formatNpr(settleModal.settledSplitSummary.paidNowPaisa)} (
+                          {formatPaymentMethodLabel(settleModal.settledSplitSummary.paidNowMethod)})
+                        </strong>{" "}
+                        and added{" "}
+                        <strong>{formatNpr(settleModal.settledSplitSummary.creditAmountPaisa)}</strong> to{" "}
+                        <strong>
+                          {settleModal.settledCreditCustomer?.name || "customer"}&apos;s Credit / Khata
+                        </strong>
+                        .
+                      </>
+                    ) : settleModal.settledMethod === "credit" ? (
                       <>
                         {settleModal.table.name} itemized bill of{" "}
                         <strong>{formatNpr(settleModal.table.activeSession.currentAmountPaisa)}</strong>{" "}
@@ -2594,20 +2889,21 @@ export function ManagerBoard({
                   </p>
                 </div>
                 <div className="flex flex-col sm:flex-row gap-2">
-                  {settleModal.settledMethod === "credit" && settleModal.settledCreditCustomer?.id && (
-                    <Button
-                      variant="secondary"
-                      className="flex-1 border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
-                      onClick={() => {
-                        const cid = settleModal.settledCreditCustomer?.id || null;
-                        setSettleModal(null);
-                        setCreditDrawerCustomerId(cid);
-                        setCreditDrawerOpen(true);
-                      }}
-                    >
-                      <BookOpen className="h-4 w-4" /> View in Credit / Khata
-                    </Button>
-                  )}
+                  {(settleModal.settledMethod === "credit" || settleModal.settledMethod === "split") &&
+                    settleModal.settledCreditCustomer?.id && (
+                      <Button
+                        variant="secondary"
+                        className="flex-1 border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                        onClick={() => {
+                          const cid = settleModal.settledCreditCustomer?.id || null;
+                          setSettleModal(null);
+                          setCreditDrawerCustomerId(cid);
+                          setCreditDrawerOpen(true);
+                        }}
+                      >
+                        <BookOpen className="h-4 w-4" /> View in Credit / Khata
+                      </Button>
+                    )}
                   <Button className="flex-1" onClick={() => setSettleModal(null)}>
                     Done
                   </Button>
@@ -2640,84 +2936,128 @@ export function ManagerBoard({
                   onEditMenu={() => setMenuModalTableId(settleModal.table.id)}
                 />
 
-                {/* Payment Mode Selector: Clicking eSewa QR / Khalti QR / Bank QR immediately displays that QR (NEVER closes modal) */}
-                <div className="space-y-3">
-                  <div className="grid grid-cols-3 gap-1.5 sm:gap-2">
-                    {PAYMENT_QR_MODES.map((m) => {
-                      const Icon = m.icon;
-                      const active = selectedQrMethod === m.method;
-                      return (
-                        <button
-                          key={m.method}
-                          type="button"
-                          onClick={() => setSelectedQrMethod(m.method)}
-                          className={`flex items-center justify-center gap-1 sm:gap-1.5 rounded-xl border px-2 sm:px-3 py-2 text-[11px] sm:text-xs font-semibold whitespace-nowrap transition-colors ${
-                            active ? m.activeClass : m.idleClass
-                          }`}
-                        >
-                          <Icon className="h-3.5 w-3.5 shrink-0 hidden sm:inline" />
-                          <span>{m.shortLabel}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  <PaymentQrViewer
-                    method={selectedQrMethod}
-                    config={data.config}
-                    onOpenVaultPaymentTab={handleOpenVaultPaymentTab}
-                  />
+                {/* 3 Clear Checkout Modes: Paid in Full | Full Credit (Khata) | Split Payment */}
+                <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-slate-800 bg-slate-950/90 p-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCheckoutTab("full");
+                      setCheckoutCreditError(null);
+                    }}
+                    className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-bold transition-colors ${
+                      checkoutTab === "full"
+                        ? "bg-emerald-500 text-slate-950"
+                        : "text-slate-300 hover:text-white"
+                    }`}
+                  >
+                    <Banknote className="h-3.5 w-3.5 shrink-0" />
+                    <span>Paid in Full</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCheckoutTab("credit");
+                      setCheckoutCreditError(null);
+                      void loadCreditCustomers();
+                    }}
+                    className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-bold transition-colors ${
+                      checkoutTab === "credit"
+                        ? "bg-amber-500 text-slate-950"
+                        : "text-slate-300 hover:text-white"
+                    }`}
+                  >
+                    <BookOpen className="h-3.5 w-3.5 shrink-0" />
+                    <span>Full Credit</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCheckoutTab("split");
+                      setCheckoutCreditError(null);
+                      void loadCreditCustomers();
+                    }}
+                    className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-bold transition-colors ${
+                      checkoutTab === "split"
+                        ? "bg-sky-400 text-slate-950"
+                        : "text-slate-300 hover:text-white"
+                    }`}
+                  >
+                    <SplitSquareHorizontal className="h-3.5 w-3.5 shrink-0" />
+                    <span>Split Payment</span>
+                  </button>
                 </div>
 
-                {/* Explicit Payment Settlement Buttons (QR, Cash, Credit / Khata) */}
-                {checkoutCreditOpen ? (
+                {checkoutTab === "full" ? (
+                  <>
+                    {/* Payment QR Mode Selector */}
+                    <div className="space-y-3">
+                      <div className="grid grid-cols-3 gap-1.5 sm:gap-2">
+                        {PAYMENT_QR_MODES.map((m) => {
+                          const Icon = m.icon;
+                          const active = selectedQrMethod === m.method;
+                          return (
+                            <button
+                              key={m.method}
+                              type="button"
+                              onClick={() => setSelectedQrMethod(m.method)}
+                              className={`flex items-center justify-center gap-1 sm:gap-1.5 rounded-xl border px-2 sm:px-3 py-2 text-[11px] sm:text-xs font-semibold whitespace-nowrap transition-colors ${
+                                active ? m.activeClass : m.idleClass
+                              }`}
+                            >
+                              <Icon className="h-3.5 w-3.5 shrink-0 hidden sm:inline" />
+                              <span>{m.shortLabel}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <PaymentQrViewer
+                        method={selectedQrMethod}
+                        config={data.config}
+                        onOpenPaymentSetup={handleOpenPaymentSetup}
+                      />
+                    </div>
+
+                    <div className="grid gap-2.5 sm:grid-cols-2">
+                      {selectedQrHasImage && (
+                        <Button
+                          size="lg"
+                          variant="secondary"
+                          className={`h-12 ${selectedModeMeta.confirmClass}`}
+                          onClick={() => handleSettle(selectedQrMethod)}
+                        >
+                          <CheckCircle2 className="h-4 w-4" />
+                          Paid ({selectedModeMeta.shortLabel})
+                        </Button>
+                      )}
+
+                      <Button
+                        size="lg"
+                        className={`h-12 ${!selectedQrHasImage ? "sm:col-span-2" : ""}`}
+                        onClick={() => handleSettle("cash")}
+                      >
+                        <Banknote className="h-4 w-4" /> Paid via Cash
+                      </Button>
+                    </div>
+                  </>
+                ) : (
                   <CreditCheckoutPanel
+                    key={checkoutTab}
+                    splitMode={checkoutTab === "split"}
                     grandTotalPaisa={settleModal.table.activeSession.currentAmountPaisa}
                     customers={creditCustomers}
+                    defaultAuthorizedBy={account.fullName || data.config.clubName || "Manager"}
                     loadingCustomers={creditCustomersLoading}
                     submitting={checkoutCreditBusy}
                     error={checkoutCreditError}
                     onCancel={() => {
-                      setCheckoutCreditOpen(false);
+                      setCheckoutTab("full");
                       setCheckoutCreditError(null);
                     }}
-                    onConfirmCredit={(payload) => void handleSettle("credit", payload)}
+                    onConfirmCredit={(payload) =>
+                      void handleSettle(payload.isSplit ? "split" : "credit", payload)
+                    }
                   />
-                ) : (
-                  <div className="grid gap-2.5 sm:grid-cols-3">
-                    {selectedQrHasImage && (
-                      <Button
-                        size="lg"
-                        variant="secondary"
-                        className={`h-12 ${selectedModeMeta.confirmClass}`}
-                        onClick={() => handleSettle(selectedQrMethod)}
-                      >
-                        <CheckCircle2 className="h-4 w-4" />
-                        Paid ({selectedModeMeta.shortLabel})
-                      </Button>
-                    )}
-
-                    <Button
-                      size="lg"
-                      className={`h-12 ${!selectedQrHasImage ? "sm:col-span-2" : ""}`}
-                      onClick={() => handleSettle("cash")}
-                    >
-                      <Banknote className="h-4 w-4" /> Paid via Cash
-                    </Button>
-
-                    <Button
-                      size="lg"
-                      variant="secondary"
-                      className="h-12 border-amber-500/45 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25 font-bold"
-                      onClick={() => {
-                        setCheckoutCreditError(null);
-                        setCheckoutCreditOpen(true);
-                        void loadCreditCustomers();
-                      }}
-                    >
-                      <BookOpen className="h-4 w-4 text-amber-300" /> Credit / Khata
-                    </Button>
-                  </div>
                 )}
 
                 <div className="text-center text-[11px] text-slate-400 flex items-center justify-center gap-1.5">

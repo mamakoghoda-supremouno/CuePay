@@ -16,13 +16,17 @@ import { sendClubPushNotification } from "@/lib/push";
 import { getServerAppBaseUrl } from "@/lib/server-url";
 import { slugify } from "@/lib/utils";
 import type {
+  ClubExpense,
   CreditCustomer,
   CreditLedgerEntry,
   CreditRepaymentMethod,
+  ExpensePeriod,
   HouseAccount,
   HouseConfig,
   LiveTableCardData,
   MenuBillItem,
+  PaidNowMethod,
+  PnlSummary,
   SettledBillRecord,
   SettlementMethod,
   SnookerTable,
@@ -180,6 +184,18 @@ export async function getDashboardSnapshot(clubId: string, serverNow = new Date(
       todayCashPaisa += amt;
     } else if (s.paymentMethod === "credit") {
       todayCreditPaisa += amt;
+    } else if (s.paymentMethod === "split") {
+      const paidNow = Math.max(0, Math.min(amt, Number(s.paidNowPaisa || 0)));
+      const creditPart = Math.max(0, Number(s.creditAmountPaisa ?? amt - paidNow));
+      todayCreditPaisa += creditPart;
+      if (s.paidNowMethod === "cash" || !s.paidNowMethod) {
+        todayCashPaisa += paidNow;
+      } else {
+        todayQrPaisa += paidNow;
+        if (s.paidNowMethod === "khalti") todayKhaltiPaisa += paidNow;
+        else if (s.paidNowMethod === "esewa") todayEsewaPaisa += paidNow;
+        else todayBankQrPaisa += paidNow;
+      }
     } else {
       todayQrPaisa += amt;
       if (s.paymentMethod === "khalti") todayKhaltiPaisa += amt;
@@ -211,6 +227,9 @@ export async function getDashboardSnapshot(clubId: string, serverNow = new Date(
       durationSeconds: s.durationSeconds ?? 0,
       finalAmountPaisa: finalAmt,
       paymentMethod: s.paymentMethod || "cash",
+      paidNowPaisa: s.paidNowPaisa ?? null,
+      paidNowMethod: s.paidNowMethod ?? null,
+      creditAmountPaisa: s.creditAmountPaisa ?? null,
       settledByName: s.settledByName,
       paidAt: s.paidAt!,
     };
@@ -604,16 +623,23 @@ const METHOD_LABELS: Record<SettlementMethod, string> = {
   qr: "QR Pay",
   cash: "Cash",
   credit: "Credit / Khata",
+  split: "Split (Pay Now + Credit)",
 };
 
 export async function settleTablePayment(params: {
   sessionId: string;
   clubId: string;
   method: SettlementMethod;
+  split?: {
+    paidNowPaisa: number;
+    paidNowMethod: PaidNowMethod;
+  };
   credit?: {
     customerId?: string;
     newCustomerName?: string;
     newCustomerPhone?: string | null;
+    authorizedBy?: string | null;
+    note?: string | null;
   };
   settledBy?: { id: string; fullName: string; role: string } | null;
   serverNow?: Date;
@@ -668,10 +694,45 @@ export async function settleTablePayment(params: {
     ? `${params.settledBy.fullName} (${params.settledBy.role === "waiter" ? "Waiter" : "Manager"})`
     : null;
 
+  const safeFinalAmount = finalAmountPaisa ?? 0;
+  const isSplit = params.method === "split";
+  const usesCredit = params.method === "credit" || isSplit;
+
+  let splitPaidNowPaisa: number | null = null;
+  let splitPaidNowMethod: PaidNowMethod | null = null;
+  let creditAmountPaisa = 0;
+
+  if (isSplit) {
+    const rawPaidNow = Math.round(Number(params.split?.paidNowPaisa ?? 0));
+    if (!Number.isInteger(rawPaidNow) || rawPaidNow <= 0) {
+      throw new HouseEngineError(
+        "Enter an Amount Paid Now greater than NPR 0 for Split Payment.",
+        400,
+        "INVALID_SPLIT_AMOUNT"
+      );
+    }
+    if (rawPaidNow >= safeFinalAmount) {
+      throw new HouseEngineError(
+        `Amount Paid Now must be less than the total bill (${formatNpr(safeFinalAmount)}). Use Paid in Full instead.`,
+        400,
+        "SPLIT_EXCEEDS_TOTAL"
+      );
+    }
+    splitPaidNowPaisa = rawPaidNow;
+    splitPaidNowMethod = params.split?.paidNowMethod ?? "cash";
+    creditAmountPaisa = safeFinalAmount - rawPaidNow;
+  } else if (params.method === "credit") {
+    splitPaidNowPaisa = 0;
+    creditAmountPaisa = safeFinalAmount;
+  } else {
+    splitPaidNowPaisa = safeFinalAmount;
+    creditAmountPaisa = 0;
+  }
+
   let resolvedCustomer: CreditCustomer | undefined;
   let createdCreditEntry: CreditLedgerEntry | undefined;
 
-  if (params.method === "credit") {
+  if (usesCredit) {
     const customerId = params.credit?.customerId?.trim();
     const newName = params.credit?.newCustomerName?.trim();
     const newPhone = params.credit?.newCustomerPhone?.trim() || null;
@@ -698,24 +759,32 @@ export async function settleTablePayment(params: {
   }
 
   const nowIso = now.toISOString();
-  const safeFinalAmount = finalAmountPaisa ?? 0;
 
   const creditWrites: Promise<unknown>[] = [];
-  if (params.method === "credit" && resolvedCustomer) {
-    const nextTotalCredit = resolvedCustomer.totalCreditPaisa + safeFinalAmount;
+  if (usesCredit && resolvedCustomer) {
+    const previousBalancePaisa = resolvedCustomer.balancePaisa;
+    const nextTotalCredit = resolvedCustomer.totalCreditPaisa + creditAmountPaisa;
     const nextBalance = Math.max(0, nextTotalCredit - resolvedCustomer.totalPaidPaisa);
     const nextEntryCount = resolvedCustomer.entryCount + 1;
+    const authorizedBy =
+      params.credit?.authorizedBy?.trim() ||
+      params.settledBy?.fullName?.trim() ||
+      settledByLabel ||
+      null;
+    const note = params.credit?.note?.trim() || null;
     const entry: CreditLedgerEntry = {
       id: newId("kht"),
       clubId: params.clubId,
       customerId: resolvedCustomer.id,
       customerName: resolvedCustomer.name,
       type: "credit_bill",
-      amountPaisa: safeFinalAmount,
+      amountPaisa: creditAmountPaisa,
+      previousBalancePaisa,
       balanceAfterPaisa: nextBalance,
       createdAt: nowIso,
       recordedByName: settledByLabel,
-      note: null,
+      authorizedBy,
+      note,
       sessionId: session.id,
       sessionNumber: session.sessionNumber,
       tableId: table.id,
@@ -730,6 +799,9 @@ export async function settleTablePayment(params: {
       menuSubtotalPaisa,
       playFeePaisa: playFeePaisa ?? 0,
       paymentMethod: null,
+      totalBillPaisa: safeFinalAmount,
+      paidNowPaisa: isSplit ? splitPaidNowPaisa : 0,
+      paidNowMethod: isSplit ? splitPaidNowMethod : null,
     };
     createdCreditEntry = entry;
     creditWrites.push(
@@ -764,6 +836,9 @@ export async function settleTablePayment(params: {
         menuSubtotalPaisa,
         finalAmountPaisa: safeFinalAmount,
         paymentMethod: params.method,
+        paidNowPaisa: splitPaidNowPaisa,
+        paidNowMethod: splitPaidNowMethod,
+        creditAmountPaisa,
         settledByAccountId: params.settledBy?.id ?? null,
         settledByName: settledByLabel,
         paidAt: nowIso,
@@ -781,7 +856,9 @@ export async function settleTablePayment(params: {
   ]);
 
   const via =
-    params.method === "credit" && resolvedCustomer
+    isSplit && resolvedCustomer && splitPaidNowPaisa
+      ? `Split (${formatNpr(splitPaidNowPaisa)} ${METHOD_LABELS[splitPaidNowMethod || "cash"]} + ${formatNpr(creditAmountPaisa)} Credit to ${resolvedCustomer.name})`
+      : params.method === "credit" && resolvedCustomer
       ? `Credit / Khata (${resolvedCustomer.name})`
       : METHOD_LABELS[params.method] || params.method;
   const byText = params.settledBy ? ` by ${params.settledBy.fullName}` : "";
@@ -794,10 +871,10 @@ export async function settleTablePayment(params: {
     message: `${updatedTable.name} settled via ${via}${byText} — Table available`,
   });
 
-  if (params.method === "credit" && resolvedCustomer) {
+  if (usesCredit && resolvedCustomer) {
     emitHouseEvent("credit_updated", {
       clubId: updatedTable.clubId,
-      message: `Added ${formatNpr(safeFinalAmount)} to ${resolvedCustomer.name}'s Credit / Khata`,
+      message: `Added ${formatNpr(creditAmountPaisa)} to ${resolvedCustomer.name}'s Credit / Khata`,
     });
   }
 
@@ -1014,8 +1091,8 @@ function enforceMutuallyExclusiveRates(params: {
 } {
   let minPaisa = params.resolvedRateMin;
   let framePaisa = params.resolvedRateFrame;
-  const hasMin = typeof minPaisa === "number" && minPaisa > 0;
-  const hasFrame = typeof framePaisa === "number" && framePaisa > 0;
+  const hasMin = typeof minPaisa === "number" && Number.isFinite(minPaisa) && minPaisa >= 0;
+  const hasFrame = typeof framePaisa === "number" && Number.isFinite(framePaisa) && framePaisa >= 0;
 
   if (hasMin && hasFrame) {
     if (params.mode === "pool") {
@@ -1171,7 +1248,7 @@ export async function updateVaultSettings(
     }
   }
 
-  emitHouseEvent("vault_updated", { clubId, message: "Vault settings updated" });
+  emitHouseEvent("vault_updated", { clubId, message: "Club settings updated" });
   return updated;
 }
 
@@ -1431,7 +1508,9 @@ export async function listClubCreditCustomers(
     totalPendingPaisa: number;
   };
 }> {
-  const all = await getStore().listCreditCustomers(clubId);
+  const all = [...(await getStore().listCreditCustomers(clubId))].sort((a, b) =>
+    a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true })
+  );
   const q = (searchQuery || "").trim().toLowerCase();
   const customers = q
     ? all.filter(
@@ -1540,6 +1619,7 @@ export async function recordClubCreditPayment(params: {
     );
   }
 
+  const previousBalancePaisa = customer.balancePaisa;
   const nextTotalPaid = customer.totalPaidPaisa + amountPaisa;
   const nextBalance = Math.max(0, customer.totalCreditPaisa - nextTotalPaid);
   const nextEntryCount = customer.entryCount + 1;
@@ -1555,9 +1635,11 @@ export async function recordClubCreditPayment(params: {
     customerName: customer.name,
     type: "payment",
     amountPaisa,
+    previousBalancePaisa,
     balanceAfterPaisa: nextBalance,
     createdAt: nowIso,
     recordedByName,
+    authorizedBy: params.recordedBy?.fullName?.trim() || recordedByName,
     note: params.note?.trim() || null,
     sessionId: null,
     sessionNumber: null,
@@ -1596,4 +1678,162 @@ export async function recordClubCreditPayment(params: {
   });
 
   return { customer: updatedCustomer, entry };
+}
+
+// ============================================================
+// Club Expense Tracker & Profit / Loss Calculator
+// Stored per clubId under clubs/{clubId}/expenses/{expenseId}
+// ============================================================
+
+function resolveNepalPeriodBounds(period: ExpensePeriod, serverNow: Date): {
+  fromDate: string;
+  toDate: string;
+} {
+  const todayStr = formatNepalDate(serverNow); // YYYY-MM-DD in Asia/Kathmandu
+  if (period === "today") {
+    return { fromDate: todayStr, toDate: todayStr };
+  }
+  const [y, m, d] = todayStr.split("-").map((n) => Number.parseInt(n, 10));
+  if (period === "month") {
+    const first = `${String(y).padStart(4, "0")}-${String(m).padStart(2, "0")}-01`;
+    return { fromDate: first, toDate: todayStr };
+  }
+  // This Week: Monday of current week (or last 7 days if Sunday) -> Monday..Today in Nepal
+  const utcMidday = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+  const dow = utcMidday.getUTCDay(); // 0=Sun..6=Sat
+  const daysSinceMonday = dow === 0 ? 6 : dow - 1;
+  const monday = new Date(utcMidday.getTime() - daysSinceMonday * 86_400_000);
+  const fromDate = `${monday.getUTCFullYear()}-${String(monday.getUTCMonth() + 1).padStart(2, "0")}-${String(monday.getUTCDate()).padStart(2, "0")}`;
+  return { fromDate, toDate: todayStr };
+}
+
+export async function getClubExpensesAndPnl(
+  clubId: string,
+  period: ExpensePeriod = "today",
+  serverNow = new Date()
+): Promise<{
+  period: ExpensePeriod;
+  expenses: ClubExpense[];
+  pnl: PnlSummary;
+  dueCustomers: CreditCustomer[];
+  totalCreditDuePaisa: number;
+}> {
+  const store = getStore();
+  const { fromDate, toDate } = resolveNepalPeriodBounds(period, serverNow);
+
+  const [allExpenses, allSessions, allCustomers] = await Promise.all([
+    store.listClubExpenses(clubId),
+    store.listClubSessions(clubId),
+    store.listCreditCustomers(clubId),
+  ]);
+
+  const expenses = allExpenses.filter((e) => e.expenseDate >= fromDate && e.expenseDate <= toDate);
+  const loggedExpensesPaisa = expenses.reduce((sum, e) => sum + Math.max(0, e.amountPaisa), 0);
+
+  let collectedCashPaisa = 0;
+  let collectedQrPaisa = 0;
+  let creditSalesBilledPaisa = 0;
+  let settledSessionCount = 0;
+
+  for (const s of allSessions) {
+    if (s.status !== "paid" || !s.paidAt) continue;
+    const paidDate = formatNepalDate(s.paidAt);
+    if (paidDate < fromDate || paidDate > toDate) continue;
+    settledSessionCount += 1;
+
+    const amt = Math.max(0, Number(s.finalAmountPaisa || 0));
+    if (s.paymentMethod === "cash") {
+      collectedCashPaisa += amt;
+    } else if (s.paymentMethod === "credit") {
+      creditSalesBilledPaisa += amt;
+    } else if (s.paymentMethod === "split") {
+      const paidNow = Math.max(0, Math.min(amt, Number(s.paidNowPaisa || 0)));
+      const creditPart = Math.max(0, Number(s.creditAmountPaisa ?? amt - paidNow));
+      creditSalesBilledPaisa += creditPart;
+      if (s.paidNowMethod === "cash" || !s.paidNowMethod) {
+        collectedCashPaisa += paidNow;
+      } else {
+        collectedQrPaisa += paidNow;
+      }
+    } else {
+      collectedQrPaisa += amt;
+    }
+  }
+
+  const collectedRevenuePaisa = collectedCashPaisa + collectedQrPaisa;
+  const totalRevenuePaisa = collectedRevenuePaisa + creditSalesBilledPaisa;
+  const netProfitPaisa = totalRevenuePaisa - loggedExpensesPaisa;
+
+  const dueCustomers = allCustomers
+    .filter((c) => c.balancePaisa > 0)
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true }));
+  const totalCreditDuePaisa = dueCustomers.reduce((sum, c) => sum + c.balancePaisa, 0);
+
+  return {
+    period,
+    expenses,
+    pnl: {
+      period,
+      fromDate,
+      toDate,
+      collectedCashPaisa,
+      collectedQrPaisa,
+      collectedRevenuePaisa,
+      creditSalesBilledPaisa,
+      totalRevenuePaisa,
+      loggedExpensesPaisa,
+      netProfitPaisa,
+      settledSessionCount,
+    },
+    dueCustomers,
+    totalCreditDuePaisa,
+  };
+}
+
+export async function addClubExpense(
+  clubId: string,
+  input: {
+    category: string;
+    item?: string;
+    amountPaisa: number;
+    expenseDate?: string;
+    recordedBy?: { id: string; fullName: string; role: string } | null;
+    serverNow?: Date;
+  }
+): Promise<ClubExpense> {
+  const now = input.serverNow ?? new Date();
+  const cleanCategory = input.category.trim();
+  if (!cleanCategory) {
+    throw new HouseEngineError("Expense category is required.", 400, "CATEGORY_REQUIRED");
+  }
+  const safeAmount = Math.max(0, Math.round(Number(input.amountPaisa)));
+  if (!Number.isFinite(safeAmount) || safeAmount < 0) {
+    throw new HouseEngineError("Expense amount must be 0 or greater.", 400, "INVALID_AMOUNT");
+  }
+  const expenseDate =
+    input.expenseDate && /^\d{4}-\d{2}-\d{2}$/.test(input.expenseDate)
+      ? input.expenseDate
+      : formatNepalDate(now);
+  const nowIso = now.toISOString();
+  const recordedByName = input.recordedBy
+    ? `${input.recordedBy.fullName} (${input.recordedBy.role === "waiter" ? "Waiter" : "Manager"})`
+    : null;
+
+  const expense: ClubExpense = {
+    id: newId("exp"),
+    clubId,
+    category: cleanCategory,
+    item: (input.item || "").trim(),
+    amountPaisa: safeAmount,
+    expenseDate,
+    recordedByName,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  return getStore().createClubExpense(expense);
+}
+
+export async function removeClubExpense(clubId: string, expenseId: string): Promise<void> {
+  await getStore().deleteClubExpense(clubId, expenseId);
 }

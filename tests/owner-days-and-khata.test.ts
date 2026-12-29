@@ -2,13 +2,16 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { resetDbForTests } from "@/lib/db";
 import { registerClubByEmail } from "@/lib/auth";
 import {
+  addClubExpense,
   createClubCreditCustomer,
   endTableSession,
   getClubCreditLedger,
+  getClubExpensesAndPnl,
   getDashboardSnapshot,
   listClubCreditCustomers,
   manageAccountSubscription,
   recordClubCreditPayment,
+  removeClubExpense,
   settleTablePayment,
   startTableSession,
   updateSessionMenuItems,
@@ -133,7 +136,7 @@ describe("Owner Custom Days & Customer Credit / Khata System", () => {
       serverNow: t10,
     });
 
-    // Settle onto Credit / Khata by creating new customer "Ram"
+    // Settle onto Credit / Khata by creating new customer "Ram" with Authorized By & Note
     const settled = await settleTablePayment({
       sessionId: started.session.id,
       clubId,
@@ -141,6 +144,8 @@ describe("Owner Custom Days & Customer Credit / Khata System", () => {
       credit: {
         newCustomerName: "Ram",
         newCustomerPhone: "9841000001",
+        authorizedBy: "Sushil Manager",
+        note: "Will pay tomorrow evening",
       },
       settledBy: { id: acc.id, fullName: "Manager", role: "manager" },
       serverNow: new Date(t10.getTime() + 30_000),
@@ -156,6 +161,10 @@ describe("Owner Custom Days & Customer Credit / Khata System", () => {
     expect(settled.creditEntry?.playFeePaisa).toBe(rupeesToPaisa(50));
     expect(settled.creditEntry?.menuSubtotalPaisa).toBe(rupeesToPaisa(340));
     expect(settled.creditEntry?.amountPaisa).toBe(rupeesToPaisa(390));
+    expect(settled.creditEntry?.previousBalancePaisa).toBe(0);
+    expect(settled.creditEntry?.balanceAfterPaisa).toBe(rupeesToPaisa(390));
+    expect(settled.creditEntry?.authorizedBy).toBe("Sushil Manager");
+    expect(settled.creditEntry?.note).toBe("Will pay tomorrow evening");
 
     // Verify today's Cash & QR collected are NOT inflated by unpaid Credit / Khata
     const dash = await getDashboardSnapshot(clubId, new Date(t10.getTime() + 60_000));
@@ -164,8 +173,13 @@ describe("Owner Custom Days & Customer Credit / Khata System", () => {
     expect(dash.stats.todayTotalPaisa).toBe(0);
     expect(dash.stats.todayCreditPaisa).toBe(rupeesToPaisa(390));
 
-    // Create another customer and verify search by name and phone
+    // Create customers out of order and verify alphabetical A-Z sorting + search by name and phone
     await createClubCreditCustomer(clubId, { name: "Sita", phone: "9801234567", serverNow: t10 });
+    await createClubCreditCustomer(clubId, { name: "Aarav", phone: "9809998888", serverNow: t10 });
+
+    const allSorted = await listClubCreditCustomers(clubId);
+    expect(allSorted.customers.map((c) => c.name)).toEqual(["Aarav", "Ram", "Sita"]);
+
     const searchByName = await listClubCreditCustomers(clubId, "ram");
     expect(searchByName.customers).toHaveLength(1);
     expect(searchByName.customers[0].name).toBe("Ram");
@@ -189,7 +203,9 @@ describe("Owner Custom Days & Customer Credit / Khata System", () => {
     expect(partial.customer.totalPaidPaisa).toBe(rupeesToPaisa(190));
     expect(partial.customer.balancePaisa).toBe(rupeesToPaisa(200));
     expect(partial.entry.type).toBe("payment");
+    expect(partial.entry.previousBalancePaisa).toBe(rupeesToPaisa(390));
     expect(partial.entry.balanceAfterPaisa).toBe(rupeesToPaisa(200));
+    expect(partial.entry.authorizedBy).toBe("Manager");
 
     // Overpayment (> Rs. 200) must be rejected
     await expect(
@@ -221,5 +237,122 @@ describe("Owner Custom Days & Customer Credit / Khata System", () => {
     expect(billEntry.menuItems[0].name).toBe("Momo (Chicken)");
     expect(billEntry.menuItems[0].qty).toBe(2);
     expect(billEntry.amountPaisa).toBe(rupeesToPaisa(390));
+  });
+
+  it("supports 0 rates (>= 0), Split Payment (5000 Cash + 5000 Credit on 10000 bill), and Expense Tracker P&L", async () => {
+    const { acc, clubId, t0 } = await createRegisteredAccount("split.pnl.test@gmail.com");
+    await manageAccountSubscription({
+      accountId: acc.id,
+      action: "add_days",
+      days: 7,
+      ownerEmail: "hridayaadhikari700@gmail.com",
+      serverNow: t0,
+    });
+
+    await updateVaultSettings(clubId, {
+      clubName: "Everest Cue Arena",
+      activeTableCount: 2,
+    });
+
+    // 1. Test 0 Rate/min (Snooker) and 0 Rate/frame (Pool) cleanly
+    await updateTableConfig(clubId, {
+      tableId: "table-1",
+      name: "Free Practice 1",
+      mode: "snooker",
+      ratePerMin: 0,
+      ratePerFrame: null,
+    });
+    await updateTableConfig(clubId, {
+      tableId: "table-2",
+      name: "Free Pool 2",
+      mode: "pool",
+      ratePerMin: null,
+      ratePerFrame: 0,
+    });
+
+    const zeroSnap = await getDashboardSnapshot(clubId, t0);
+    expect(zeroSnap.tables[0].billingType).toBe("minute");
+    expect(zeroSnap.tables[0].customRatePerMinutePaisa).toBe(0);
+    expect(zeroSnap.tables[0].effectiveRatePerMinutePaisa).toBe(0);
+    expect(zeroSnap.tables[1].billingType).toBe("frame");
+    expect(zeroSnap.tables[1].customRatePerFramePaisa).toBe(0);
+    expect(zeroSnap.tables[1].effectiveRatePerFramePaisa).toBe(0);
+
+    // 2. Run a 10,000 NPR bill (0 play + 10,000 menu) -> Split 5,000 Cash + 5,000 Credit to "Ram"
+    const started = await startTableSession({
+      clubId,
+      tableId: "table-1",
+      serverNow: t0,
+    });
+    await updateSessionMenuItems(clubId, started.session.id, [
+      { id: "m1", name: "VIP Snooker Package", qty: 1, ratePaisa: rupeesToPaisa(10_000) },
+    ]);
+    const t5 = new Date(t0.getTime() + 5 * 60_000);
+    await endTableSession({ sessionId: started.session.id, staffClubId: clubId, serverNow: t5 });
+
+    const splitRes = await settleTablePayment({
+      sessionId: started.session.id,
+      clubId,
+      method: "split",
+      split: {
+        paidNowPaisa: rupeesToPaisa(5_000),
+        paidNowMethod: "cash",
+      },
+      credit: {
+        newCustomerName: "Ram",
+        newCustomerPhone: "9841999999",
+        authorizedBy: "Club Manager",
+        note: "Half paid cash",
+      },
+      settledBy: { id: acc.id, fullName: "Manager", role: "manager" },
+      serverNow: new Date(t5.getTime() + 10_000),
+    });
+
+    expect(splitRes.session.paymentMethod).toBe("split");
+    expect(splitRes.session.paidNowPaisa).toBe(rupeesToPaisa(5_000));
+    expect(splitRes.session.creditAmountPaisa).toBe(rupeesToPaisa(5_000));
+    expect(splitRes.creditCustomer?.balancePaisa).toBe(rupeesToPaisa(5_000));
+    expect(splitRes.creditEntry?.totalBillPaisa).toBe(rupeesToPaisa(10_000));
+    expect(splitRes.creditEntry?.paidNowPaisa).toBe(rupeesToPaisa(5_000));
+    expect(splitRes.creditEntry?.amountPaisa).toBe(rupeesToPaisa(5_000));
+
+    // Confirm Cash/QR dashboard stats reflect exact 5,000 collected + 5,000 credit
+    const afterSplitSnap = await getDashboardSnapshot(clubId, new Date(t5.getTime() + 20_000));
+    expect(afterSplitSnap.stats.todayCashPaisa).toBe(rupeesToPaisa(5_000));
+    expect(afterSplitSnap.stats.todayTotalPaisa).toBe(rupeesToPaisa(5_000));
+    expect(afterSplitSnap.stats.todayCreditPaisa).toBe(rupeesToPaisa(5_000));
+
+    // 3. Test Expense Tracker & P&L (Today / Week / Month + 0 amount + Delete)
+    const exp1 = await addClubExpense(clubId, {
+      category: "Kitchen / Cafe Supplies",
+      item: "Tea & Milk",
+      amountPaisa: rupeesToPaisa(1_500),
+      recordedBy: { id: acc.id, fullName: "Manager", role: "manager" },
+      serverNow: t5,
+    });
+    const exp2 = await addClubExpense(clubId, {
+      category: "Promo Sample",
+      item: "Free chalk",
+      amountPaisa: 0,
+      recordedBy: { id: acc.id, fullName: "Manager", role: "manager" },
+      serverNow: t5,
+    });
+
+    const pnlToday = await getClubExpensesAndPnl(clubId, "today", t5);
+    expect(pnlToday.pnl.collectedRevenuePaisa).toBe(rupeesToPaisa(5_000));
+    expect(pnlToday.pnl.creditSalesBilledPaisa).toBe(rupeesToPaisa(5_000));
+    expect(pnlToday.pnl.totalRevenuePaisa).toBe(rupeesToPaisa(10_000));
+    expect(pnlToday.pnl.loggedExpensesPaisa).toBe(rupeesToPaisa(1_500));
+    expect(pnlToday.pnl.netProfitPaisa).toBe(rupeesToPaisa(8_500));
+    expect(pnlToday.dueCustomers).toHaveLength(1);
+    expect(pnlToday.dueCustomers[0].name).toBe("Ram");
+    expect(pnlToday.totalCreditDuePaisa).toBe(rupeesToPaisa(5_000));
+
+    await removeClubExpense(clubId, exp1.id);
+    await removeClubExpense(clubId, exp2.id);
+    const pnlAfterDelete = await getClubExpensesAndPnl(clubId, "today", t5);
+    expect(pnlAfterDelete.expenses).toHaveLength(0);
+    expect(pnlAfterDelete.pnl.loggedExpensesPaisa).toBe(0);
+    expect(pnlAfterDelete.pnl.netProfitPaisa).toBe(rupeesToPaisa(10_000));
   });
 });

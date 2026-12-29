@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Banknote,
@@ -13,12 +13,14 @@ import {
   Receipt,
   RefreshCw,
   Search,
+  ShieldCheck,
   UserPlus,
   X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   downloadCreditBillInvoicePdf,
+  downloadCreditPaymentReceiptPdf,
   downloadCustomerStatementPdf,
   formatCreditPlayFeeLine,
 } from "@/lib/credit-invoice";
@@ -57,6 +59,28 @@ function formatMethodLabel(m: CreditRepaymentMethod | null): string {
   }
 }
 
+function sortCustomersAZ(list: CreditCustomer[]): CreditCustomer[] {
+  return [...list].sort((a, b) =>
+    a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true })
+  );
+}
+
+function computeSummary(list: CreditCustomer[]) {
+  let totalPendingPaisa = 0;
+  let customersWithDueCount = 0;
+  for (const c of list) {
+    if (c.balancePaisa > 0) {
+      totalPendingPaisa += c.balancePaisa;
+      customersWithDueCount += 1;
+    }
+  }
+  return {
+    customerCount: list.length,
+    customersWithDueCount,
+    totalPendingPaisa,
+  };
+}
+
 export function CreditKhataDrawer({
   open,
   clubName,
@@ -65,6 +89,8 @@ export function CreditKhataDrawer({
   onSummaryChange,
 }: CreditKhataDrawerProps) {
   const [customers, setCustomers] = useState<CreditCustomer[]>([]);
+  const customersRef = useRef<CreditCustomer[]>([]);
+  customersRef.current = customers;
   const [summary, setSummary] = useState({
     customerCount: 0,
     customersWithDueCount: 0,
@@ -97,7 +123,7 @@ export function CreditKhataDrawer({
 
   const notify = useCallback((type: "ok" | "err", text: string) => {
     setMsg({ type, text });
-    setTimeout(() => setMsg((curr) => (curr?.text === text ? null : curr)), 5000);
+    setTimeout(() => setMsg((curr) => (curr?.text === text ? null : curr)), 6000);
   }, []);
 
   const loadCustomers = useCallback(async () => {
@@ -113,36 +139,39 @@ export function CreditKhataDrawer({
           totalPendingPaisa: number;
         };
       };
-      setCustomers(json.customers || []);
-      if (json.summary) {
-        setSummary(json.summary);
-        onSummaryChange?.(json.summary);
-      }
+      const sorted = sortCustomersAZ(json.customers || []);
+      setCustomers(sorted);
+      const nextSummary = json.summary || computeSummary(sorted);
+      setSummary(nextSummary);
+      onSummaryChange?.(nextSummary);
     } finally {
       setLoadingList(false);
     }
   }, [onSummaryChange]);
 
-  const loadLedger = useCallback(async (customerId: string) => {
-    setLoadingLedger(true);
-    try {
-      const res = await fetch(`/api/credits/${encodeURIComponent(customerId)}`, {
-        cache: "no-store",
-      });
-      if (!res.ok) {
-        notify("err", "Could not load customer Khata ledger.");
-        return;
+  const loadLedger = useCallback(
+    async (customerId: string) => {
+      setLoadingLedger(true);
+      try {
+        const res = await fetch(`/api/credits/${encodeURIComponent(customerId)}`, {
+          cache: "no-store",
+        });
+        if (!res.ok) {
+          notify("err", "Could not load customer Khata ledger.");
+          return;
+        }
+        const json = (await res.json()) as {
+          customer: CreditCustomer;
+          entries: CreditLedgerEntry[];
+        };
+        setSelectedCustomer(json.customer);
+        setEntries(json.entries || []);
+      } finally {
+        setLoadingLedger(false);
       }
-      const json = (await res.json()) as {
-        customer: CreditCustomer;
-        entries: CreditLedgerEntry[];
-      };
-      setSelectedCustomer(json.customer);
-      setEntries(json.entries || []);
-    } finally {
-      setLoadingLedger(false);
-    }
-  }, [notify]);
+    },
+    [notify]
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -157,10 +186,12 @@ export function CreditKhataDrawer({
     }
   }, [open, initialCustomerId, loadCustomers, loadLedger]);
 
+  // Always display customers sorted alphabetically A-Z, filtered instantly by name or phone
   const filteredCustomers = useMemo(() => {
+    const sorted = sortCustomersAZ(customers);
     const q = search.trim().toLowerCase();
-    if (!q) return customers;
-    return customers.filter(
+    if (!q) return sorted;
+    return sorted.filter(
       (c) => c.name.toLowerCase().includes(q) || (c.phone && c.phone.toLowerCase().includes(q))
     );
   }, [customers, search]);
@@ -184,12 +215,20 @@ export function CreditKhataDrawer({
         notify("err", json.error || "Could not create customer.");
         return;
       }
+      const created = json.customer;
       setNewName("");
       setNewPhone("");
       setShowAddForm(false);
-      notify("ok", `Added ${json.customer.name} to Credit / Khata.`);
-      await loadCustomers();
-      setSelectedCustomer(json.customer);
+      const nextCustomers = sortCustomersAZ([
+        ...customersRef.current.filter((c) => c.id !== created.id),
+        created,
+      ]);
+      const nextSummary = computeSummary(nextCustomers);
+      setCustomers(nextCustomers);
+      setSummary(nextSummary);
+      onSummaryChange?.(nextSummary);
+      notify("ok", `Added ${created.name} to Credit / Khata.`);
+      setSelectedCustomer(created);
       setEntries([]);
     } catch {
       notify("err", "Network error creating customer.");
@@ -230,16 +269,31 @@ export function CreditKhataDrawer({
         notify("err", json.error || "Could not record payment.");
         return;
       }
-      setSelectedCustomer(json.customer);
-      setEntries((prev) => [json.entry!, ...prev]);
+
+      const updatedCustomer = json.customer;
+      const newEntry = json.entry;
+
+      // Immediately update customer detail, ledger entries, A-Z list, and global summary without needing a refresh
+      const currCustomers = customersRef.current;
+      const nextCustomers = sortCustomersAZ(
+        currCustomers.some((c) => c.id === updatedCustomer.id)
+          ? currCustomers.map((c) => (c.id === updatedCustomer.id ? updatedCustomer : c))
+          : [...currCustomers, updatedCustomer]
+      );
+      const nextSummary = computeSummary(nextCustomers);
+      setSelectedCustomer(updatedCustomer);
+      setEntries((prev) => [newEntry, ...prev.filter((item) => item.id !== newEntry.id)]);
+      setCustomers(nextCustomers);
+      setSummary(nextSummary);
+      onSummaryChange?.(nextSummary);
+
       setPayAmountStr("");
       setPayNote("");
       setShowPayForm(false);
       notify(
         "ok",
-        `Recorded ${formatNpr(json.entry.amountPaisa)} payment from ${json.customer.name}. Remaining due: ${formatNpr(json.customer.balancePaisa)}`
+        `Recorded ${formatNpr(newEntry.amountPaisa)} payment (${formatMethodLabel(newEntry.paymentMethod)}) from ${updatedCustomer.name}. Remaining due: ${formatNpr(updatedCustomer.balancePaisa)}`
       );
-      void loadCustomers();
     } catch {
       notify("err", "Network error recording payment.");
     } finally {
@@ -258,6 +312,22 @@ export function CreditKhataDrawer({
       });
     } catch {
       notify("err", "Could not generate PDF invoice.");
+    } finally {
+      setDownloadingId(null);
+    }
+  }
+
+  async function handleDownloadReceipt(entry: CreditLedgerEntry) {
+    if (!selectedCustomer) return;
+    setDownloadingId(entry.id);
+    try {
+      await downloadCreditPaymentReceiptPdf({
+        clubName,
+        customer: selectedCustomer,
+        entry,
+      });
+    } catch {
+      notify("err", "Could not generate PDF payment receipt.");
     } finally {
       setDownloadingId(null);
     }
@@ -306,15 +376,15 @@ export function CreditKhataDrawer({
               <h2 className="text-lg font-bold text-white flex items-center gap-2 truncate">
                 <BookOpen className="h-5 w-5 text-amber-400 shrink-0" />
                 <span className="truncate">
-                  {selectedCustomer ? selectedCustomer.name : "Credit / Khata Ledger"}
+                  {selectedCustomer ? selectedCustomer.name : "Credit / Khata Directory (A–Z)"}
                 </span>
               </h2>
               <p className="text-xs text-slate-400 truncate">
                 {selectedCustomer
                   ? selectedCustomer.phone
-                    ? `Phone: ${selectedCustomer.phone} • Itemized bills & repayments`
-                    : "Customer itemized credit bills & repayment history"
-                  : `${summary.customerCount} customers • ${summary.customersWithDueCount} with pending dues`}
+                    ? `Phone: ${selectedCustomer.phone} • Itemized bills & payment receipts`
+                    : "Customer itemized credit bills & payment receipts"
+                  : `${summary.customerCount} customers sorted A–Z • ${summary.customersWithDueCount} with pending dues`}
               </p>
             </div>
           </div>
@@ -345,7 +415,7 @@ export function CreditKhataDrawer({
           )}
 
           {!selectedCustomer ? (
-            /* ==================== CUSTOMER LIST VIEW ==================== */
+            /* ==================== A-Z CUSTOMER DIRECTORY VIEW ==================== */
             <>
               {/* Summary Strip */}
               <div className="rounded-2xl border border-amber-500/35 bg-amber-500/10 p-4 flex flex-wrap items-center justify-between gap-3">
@@ -368,10 +438,7 @@ export function CreditKhataDrawer({
                     <RefreshCw className={`h-3.5 w-3.5 ${loadingList ? "animate-spin" : ""}`} />
                     Refresh
                   </Button>
-                  <Button
-                    size="sm"
-                    onClick={() => setShowAddForm((v) => !v)}
-                  >
+                  <Button size="sm" onClick={() => setShowAddForm((v) => !v)}>
                     <UserPlus className="h-3.5 w-3.5" />
                     New Customer
                   </Button>
@@ -433,7 +500,7 @@ export function CreditKhataDrawer({
                 </form>
               )}
 
-              {/* Search Input */}
+              {/* Fast Search Input (Name or Phone) */}
               <div className="relative">
                 <Search className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
                 <input
@@ -441,11 +508,22 @@ export function CreditKhataDrawer({
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder="Search by customer name or phone number..."
-                  className="h-10 w-full rounded-xl border border-slate-700 bg-slate-950/90 pl-10 pr-3 text-sm text-white placeholder:text-slate-500 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500"
+                  aria-label="Search credit customers by name or phone"
+                  className="h-10 w-full rounded-xl border border-slate-700 bg-slate-950/90 pl-10 pr-9 text-sm text-white placeholder:text-slate-500 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500"
                 />
+                {search && (
+                  <button
+                    type="button"
+                    onClick={() => setSearch("")}
+                    aria-label="Clear search"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-md p-1 text-slate-400 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
               </div>
 
-              {/* Customer Rows */}
+              {/* Alphabetical A-Z Customer Rows */}
               {loadingList && customers.length === 0 ? (
                 <div className="py-12 text-center text-sm text-slate-400">
                   Loading Credit / Khata accounts...
@@ -463,7 +541,13 @@ export function CreditKhataDrawer({
                   </p>
                 </div>
               ) : (
-                <div className="space-y-2.5">
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-400 px-1">
+                    <span>Customers (A–Z)</span>
+                    <span>
+                      Showing {filteredCustomers.length} of {customers.length}
+                    </span>
+                  </div>
                   {filteredCustomers.map((c) => (
                     <button
                       key={c.id}
@@ -513,36 +597,39 @@ export function CreditKhataDrawer({
           ) : (
             /* ==================== CUSTOMER LEDGER DETAIL VIEW ==================== */
             <>
-              {/* Pending Balance Banner */}
+              {/* Bold 3-Column Summary Bar: Total Credited | Total Paid | Current Due (Balance) */}
               <div className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-4 sm:p-5 space-y-4">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div>
-                    <div className="text-xs font-bold uppercase tracking-wider text-amber-200/80">
-                      Total Due (Pending Balance)
+                <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
+                  <div className="rounded-xl border border-slate-800/80 bg-slate-950/60 p-3">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Total Credited
                     </div>
-                    <div className="mt-1 text-3xl sm:text-4xl font-extrabold text-amber-300 font-mono tabular-nums">
-                      {formatNpr(selectedCustomer.balancePaisa)}
+                    <div className="mt-1 text-base sm:text-xl font-extrabold text-white font-mono tabular-nums">
+                      {formatNpr(selectedCustomer.totalCreditPaisa)}
                     </div>
                   </div>
 
-                  <div className="text-right text-xs space-y-1">
-                    <div className="text-slate-300">
-                      Total Billed:{" "}
-                      <strong className="font-mono text-white">
-                        {formatNpr(selectedCustomer.totalCreditPaisa)}
-                      </strong>
+                  <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-300/90">
+                      Total Paid
                     </div>
-                    <div className="text-emerald-300">
-                      Total Paid:{" "}
-                      <strong className="font-mono">
-                        {formatNpr(selectedCustomer.totalPaidPaisa)}
-                      </strong>
+                    <div className="mt-1 text-base sm:text-xl font-extrabold text-emerald-400 font-mono tabular-nums">
+                      {formatNpr(selectedCustomer.totalPaidPaisa)}
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-amber-500/45 bg-amber-500/15 p-3">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-amber-200">
+                      Current Due
+                    </div>
+                    <div className="mt-1 text-base sm:text-xl font-extrabold text-amber-300 font-mono tabular-nums">
+                      {formatNpr(selectedCustomer.balancePaisa)}
                     </div>
                   </div>
                 </div>
 
-                {/* Action Buttons: Record Payment + Download Statement */}
-                <div className="flex flex-wrap items-center gap-2 pt-1">
+                {/* Action Buttons: Record Payment + Download Full Statement */}
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
                   <Button
                     size="sm"
                     disabled={selectedCustomer.balancePaisa <= 0}
@@ -564,7 +651,7 @@ export function CreditKhataDrawer({
                     onClick={() => void handleDownloadStatement()}
                   >
                     <FileText className="h-4 w-4 text-emerald-400" />
-                    {downloadingId === "statement" ? "Generating PDF..." : "Download Statement"}
+                    {downloadingId === "statement" ? "Generating PDF..." : "Download Full Statement"}
                   </Button>
                 </div>
               </div>
@@ -661,7 +748,7 @@ export function CreditKhataDrawer({
                 </form>
               )}
 
-              {/* Chronological Ledger History */}
+              {/* Chronological Ledger History (Newest First — Credit Bills & Payments Received) */}
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
                   <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
@@ -690,29 +777,52 @@ export function CreditKhataDrawer({
                       entry.type === "payment" ? (
                         <div
                           key={entry.id}
-                          className="rounded-2xl border border-emerald-500/35 bg-emerald-500/10 p-4 flex flex-wrap items-center justify-between gap-3"
+                          className="rounded-2xl border border-emerald-500/40 bg-emerald-500/10 p-4 space-y-2.5"
                         >
-                          <div className="space-y-0.5 min-w-0">
-                            <div className="flex items-center gap-2">
-                              <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
-                              <span className="text-sm font-bold text-emerald-200">
-                                Payment Received ({formatMethodLabel(entry.paymentMethod)})
-                              </span>
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="space-y-0.5 min-w-0">
+                              <div className="flex items-center gap-2">
+                                <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+                                <span className="text-sm font-bold text-emerald-200">
+                                  Payment Received ({formatMethodLabel(entry.paymentMethod)})
+                                </span>
+                              </div>
+                              <div className="text-xs text-slate-400">
+                                {formatNepalDateTime(entry.createdAt)} NPT
+                                {(entry.authorizedBy || entry.recordedByName) && (
+                                  <span> • Recorded by: {entry.authorizedBy || entry.recordedByName}</span>
+                                )}
+                              </div>
+                              {entry.note && (
+                                <div className="text-xs text-slate-300 italic">
+                                  &ldquo;{entry.note}&rdquo;
+                                </div>
+                              )}
                             </div>
-                            <div className="text-xs text-slate-400">
-                              {formatNepalDateTime(entry.createdAt)} NPT
-                              {entry.recordedByName ? ` • ${entry.recordedByName}` : ""}
-                            </div>
-                            {entry.note && (
-                              <div className="text-xs text-slate-300 italic">&ldquo;{entry.note}&rdquo;</div>
-                            )}
-                          </div>
-                          <div className="text-right shrink-0">
-                            <div className="text-base font-extrabold text-emerald-400 font-mono tabular-nums">
-                              - {formatNpr(entry.amountPaisa)}
-                            </div>
-                            <div className="text-[11px] text-slate-400 font-mono">
-                              Bal: {formatNpr(entry.balanceAfterPaisa)}
+
+                            <div className="flex items-center gap-2.5 shrink-0">
+                              <div className="text-right">
+                                <div className="text-base font-extrabold text-emerald-400 font-mono tabular-nums">
+                                  - {formatNpr(entry.amountPaisa)}
+                                </div>
+                                <div className="text-[11px] text-slate-300 font-mono">
+                                  {formatNpr(entry.previousBalancePaisa)} →{" "}
+                                  <strong className="text-white">
+                                    {formatNpr(entry.balanceAfterPaisa)}
+                                  </strong>
+                                </div>
+                              </div>
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                className="border-emerald-500/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
+                                disabled={downloadingId === entry.id}
+                                onClick={() => void handleDownloadReceipt(entry)}
+                                title="Download official PDF payment receipt"
+                              >
+                                <Download className="h-3.5 w-3.5 text-emerald-300" />
+                                {downloadingId === entry.id ? "..." : "Download Receipt"}
+                              </Button>
                             </div>
                           </div>
                         </div>
@@ -734,8 +844,18 @@ export function CreditKhataDrawer({
                               </div>
                               <div className="text-[11px] text-slate-400 mt-0.5">
                                 {formatNepalDateTime(entry.createdAt)} NPT
-                                {entry.recordedByName ? ` • ${entry.recordedByName}` : ""}
+                                {(entry.authorizedBy || entry.recordedByName) && (
+                                  <span className="inline-flex items-center gap-1 ml-1.5 text-emerald-300/90">
+                                    • <ShieldCheck className="h-3 w-3 inline" /> Auth:{" "}
+                                    {entry.authorizedBy || entry.recordedByName}
+                                  </span>
+                                )}
                               </div>
+                              {entry.note && (
+                                <div className="text-[11px] text-slate-300 italic mt-0.5">
+                                  Note: &ldquo;{entry.note}&rdquo;
+                                </div>
+                              )}
                             </div>
 
                             <div className="flex items-center gap-2.5">
@@ -792,6 +912,31 @@ export function CreditKhataDrawer({
                                     </span>
                                   </div>
                                 ))}
+                              </div>
+                            )}
+
+                            {/* Split Payment Breakdown */}
+                            {typeof entry.paidNowPaisa === "number" && entry.paidNowPaisa > 0 && (
+                              <div className="border-t border-amber-500/30 bg-amber-500/5 -mx-4 -mb-3 mt-2 px-4 py-2.5 space-y-1">
+                                <div className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                                  Split Payment Breakdown
+                                </div>
+                                <div className="flex justify-between text-slate-300">
+                                  <span>Total Bill</span>
+                                  <span className="font-mono font-semibold text-white tabular-nums">
+                                    {formatNpr(entry.totalBillPaisa ?? entry.playFeePaisa + entry.menuSubtotalPaisa)}
+                                  </span>
+                                </div>
+                                <div className="flex justify-between text-emerald-300">
+                                  <span>Paid Now ({formatMethodLabel(entry.paidNowMethod ?? "cash")})</span>
+                                  <span className="font-mono font-semibold tabular-nums">
+                                    - {formatNpr(entry.paidNowPaisa)}
+                                  </span>
+                                </div>
+                                <div className="flex justify-between text-amber-300 font-bold">
+                                  <span>Added to Credit / Khata</span>
+                                  <span className="font-mono tabular-nums">{formatNpr(entry.amountPaisa)}</span>
+                                </div>
                               </div>
                             )}
                           </div>

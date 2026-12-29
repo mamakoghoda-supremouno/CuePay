@@ -10,7 +10,7 @@ const mono = JetBrains_Mono({ subsets: ["latin"], variable: "--font-mono" });
 export const metadata: Metadata = {
   title: "CuePay — All-purpose app for snooker and pool houses",
   description:
-    "All-purpose app for snooker and pool houses — live snooker timers, pool frame counters, menu billing, isolated club vaults, and synced QR checkout.",
+    "All-purpose app for snooker and pool houses — live snooker timers, pool frame counters, menu billing, Credit / Khata, expense tracker & P&L, and synced QR checkout.",
   manifest: "/manifest.json",
   appleWebApp: {
     capable: true,

@@ -2,9 +2,11 @@ export type TableLiveStatus = "available" | "active" | "awaiting_payment";
 export type TableMode = "snooker" | "pool";
 export type TableBillingType = "minute" | "frame";
 export type SessionLiveStatus = "active" | "awaiting_payment" | "paid";
-export type SettlementMethod = "khalti" | "esewa" | "bank_qr" | "qr" | "cash" | "credit";
+export type SettlementMethod = "khalti" | "esewa" | "bank_qr" | "qr" | "cash" | "credit" | "split";
+export type PaidNowMethod = "cash" | "esewa" | "khalti" | "bank_qr";
 export type CreditEntryType = "credit_bill" | "payment";
 export type CreditRepaymentMethod = "cash" | "esewa" | "khalti" | "bank_qr";
+export type ExpensePeriod = "today" | "week" | "month";
 export type ThemeMode = "dark" | "gray" | "light";
 export type AccountRole = "platform_owner" | "manager" | "waiter";
 export type AccountStatus = "pending" | "pending_verification" | "active" | "suspended";
@@ -105,6 +107,9 @@ export interface TableSession {
   durationSeconds: number | null;
   finalAmountPaisa: number | null;
   paymentMethod: SettlementMethod | null;
+  paidNowPaisa?: number | null;
+  paidNowMethod?: PaidNowMethod | null;
+  creditAmountPaisa?: number | null;
   settledByAccountId: string | null;
   settledByName: string | null;
   paidAt: string | null;
@@ -160,6 +165,9 @@ export interface SettledBillRecord {
   durationSeconds: number;
   finalAmountPaisa: number;
   paymentMethod: SettlementMethod;
+  paidNowPaisa?: number | null;
+  paidNowMethod?: PaidNowMethod | null;
+  creditAmountPaisa?: number | null;
   settledByName: string | null;
   paidAt: string;
 }
@@ -202,9 +210,11 @@ export interface CreditLedgerEntry {
   customerName: string;
   type: CreditEntryType;
   amountPaisa: number;
+  previousBalancePaisa: number;
   balanceAfterPaisa: number;
   createdAt: string;
   recordedByName: string | null;
+  authorizedBy: string | null;
   note: string | null;
   sessionId: string | null;
   sessionNumber: number | null;
@@ -220,4 +230,35 @@ export interface CreditLedgerEntry {
   menuSubtotalPaisa: number;
   playFeePaisa: number;
   paymentMethod: CreditRepaymentMethod | null;
+  /** Split payment breakdown fields when a bill is partially paid now and remainder put on credit */
+  totalBillPaisa?: number | null;
+  paidNowPaisa?: number | null;
+  paidNowMethod?: PaidNowMethod | null;
+}
+
+export interface ClubExpense {
+  id: string;
+  clubId: string;
+  category: string;
+  item: string;
+  amountPaisa: number;
+  /** Nepal date string YYYY-MM-DD */
+  expenseDate: string;
+  recordedByName: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PnlSummary {
+  period: ExpensePeriod;
+  fromDate: string;
+  toDate: string;
+  collectedCashPaisa: number;
+  collectedQrPaisa: number;
+  collectedRevenuePaisa: number;
+  creditSalesBilledPaisa: number;
+  totalRevenuePaisa: number;
+  loggedExpensesPaisa: number;
+  netProfitPaisa: number;
+  settledSessionCount: number;
 }

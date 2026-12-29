@@ -172,21 +172,53 @@ export const endGameSchema = z.object({
 
 export const settlePaymentSchema = z
   .object({
-    method: z.enum(["khalti", "esewa", "bank_qr", "qr", "cash", "credit"]),
+    method: z.enum(["khalti", "esewa", "bank_qr", "qr", "cash", "credit", "split"]),
+    paidNowPaisa: z.number().int().min(1).max(500_000_000).optional(),
+    paidNowRupees: z.number().finite().positive().max(5_000_000).optional(),
+    paidNowMethod: z.enum(["cash", "esewa", "khalti", "bank_qr"]).optional(),
     creditCustomerId: z.string().trim().min(1).max(120).optional(),
     newCustomerName: z.string().trim().min(1, "Customer name is required").max(80).optional(),
     newCustomerPhone: z.string().trim().max(30).nullable().optional(),
+    creditAuthorizedBy: z.string().trim().max(100).nullable().optional(),
+    creditNote: z.string().trim().max(200).nullable().optional(),
   })
   .refine(
     (d) =>
-      d.method !== "credit" ||
+      (d.method !== "credit" && d.method !== "split") ||
       Boolean(d.creditCustomerId?.trim()) ||
       Boolean(d.newCustomerName?.trim()),
     {
       message: "Select an existing customer or enter a new customer name for Credit / Khata.",
       path: ["newCustomerName"],
     }
+  )
+  .refine(
+    (d) =>
+      d.method !== "split" ||
+      typeof d.paidNowPaisa === "number" ||
+      typeof d.paidNowRupees === "number",
+    {
+      message: "Enter the amount paid now for Split Payment.",
+      path: ["paidNowRupees"],
+    }
   );
+
+export const createExpenseSchema = z
+  .object({
+    category: z.string().trim().min(1, "Expense category is required").max(80),
+    item: z.string().trim().max(150).optional().default(""),
+    amountPaisa: z.number().int().min(0, "Amount cannot be negative").max(500_000_000).optional(),
+    amountRupees: z.number().finite().min(0, "Amount cannot be negative").max(5_000_000).optional(),
+    expenseDate: z
+      .string()
+      .trim()
+      .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD")
+      .optional(),
+  })
+  .refine((d) => typeof d.amountPaisa === "number" || typeof d.amountRupees === "number", {
+    message: "Please enter a valid expense amount (0 or more).",
+    path: ["amountRupees"],
+  });
 
 export const createCreditCustomerSchema = z.object({
   name: z.string().trim().min(1, "Customer name is required").max(80, "Customer name is too long"),

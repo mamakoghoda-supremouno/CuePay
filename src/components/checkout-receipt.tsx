@@ -1,10 +1,10 @@
 "use client";
 
 import React, { useMemo, useState } from "react";
-import { BookOpen, Minus, Plus, Search, UserPlus, UtensilsCrossed } from "lucide-react";
+import { Banknote, BookOpen, Minus, Plus, Search, SplitSquareHorizontal, UserPlus, UtensilsCrossed } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { formatDurationReadable, formatNepalDateTime, formatNpr, paisaToRupees } from "@/lib/money";
-import type { CreditCustomer, MenuBillItem, TableBillingType, TableMode } from "@/lib/types";
+import { formatDurationReadable, formatNepalDateTime, formatNpr, paisaToRupees, rupeesToPaisa } from "@/lib/money";
+import type { CreditCustomer, MenuBillItem, PaidNowMethod, TableBillingType, TableMode } from "@/lib/types";
 
 export interface CheckoutReceiptProps {
   clubName: string;
@@ -192,25 +192,42 @@ export const CheckoutReceipt = React.memo(function CheckoutReceipt({
 export interface CreditCheckoutPanelProps {
   grandTotalPaisa: number;
   customers: CreditCustomer[];
+  /** When true, runs in Split Payment (Pay Now + Remaining to Credit) mode */
+  splitMode?: boolean;
+  defaultAuthorizedBy?: string;
   loadingCustomers?: boolean;
   submitting?: boolean;
   error?: string | null;
   onCancel: () => void;
   onConfirmCredit: (payload: {
+    isSplit?: boolean;
+    paidNowPaisa?: number;
+    paidNowMethod?: PaidNowMethod;
     creditCustomerId?: string;
     newCustomerName?: string;
     newCustomerPhone?: string | null;
+    creditAuthorizedBy?: string | null;
+    creditNote?: string | null;
   }) => void;
 }
 
+const PAID_NOW_METHODS: Array<{ value: PaidNowMethod; label: string }> = [
+  { value: "cash", label: "Cash" },
+  { value: "esewa", label: "eSewa" },
+  { value: "khalti", label: "Khalti" },
+  { value: "bank_qr", label: "Bank QR" },
+];
+
 /**
- * Inline Checkout "Put on Credit / Khata" selector panel:
- * Lets the manager pick an existing customer (searchable by name or phone)
- * OR quickly create a new customer with Name + optional Phone and save the full itemized bill.
+ * Inline Checkout "Full Credit (Khata)" & "Split Payment (Pay Now + Credit)" selector panel:
+ * Lets the manager pick an existing customer (A-Z searchable by name or phone)
+ * OR quickly add a new customer with Name + optional Phone, plus optional Authorized By / Note.
  */
 export const CreditCheckoutPanel = React.memo(function CreditCheckoutPanel({
   grandTotalPaisa,
   customers,
+  splitMode = false,
+  defaultAuthorizedBy = "",
   loadingCustomers = false,
   submitting = false,
   error = null,
@@ -222,11 +239,18 @@ export const CreditCheckoutPanel = React.memo(function CreditCheckoutPanel({
   const [selectedId, setSelectedId] = useState<string>("");
   const [newName, setNewName] = useState("");
   const [newPhone, setNewPhone] = useState("");
+  const [authorizedBy, setAuthorizedBy] = useState(defaultAuthorizedBy);
+  const [creditNote, setCreditNote] = useState("");
+  const [paidNowStr, setPaidNowStr] = useState("");
+  const [paidNowMethod, setPaidNowMethod] = useState<PaidNowMethod>("cash");
 
   const filtered = useMemo(() => {
+    const sorted = [...customers].sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true })
+    );
     const q = search.trim().toLowerCase();
-    if (!q) return customers;
-    return customers.filter(
+    if (!q) return sorted;
+    return sorted.filter(
       (c) => c.name.toLowerCase().includes(q) || (c.phone && c.phone.toLowerCase().includes(q))
     );
   }, [customers, search]);
@@ -236,19 +260,35 @@ export const CreditCheckoutPanel = React.memo(function CreditCheckoutPanel({
     [customers, selectedId]
   );
 
+  const parsedPaidNowRupees = paidNowStr.trim() === "" ? NaN : Number(paidNowStr.trim());
+  const paidNowPaisa =
+    Number.isFinite(parsedPaidNowRupees) && parsedPaidNowRupees > 0
+      ? rupeesToPaisa(parsedPaidNowRupees)
+      : 0;
+  const remainingCreditPaisa = Math.max(0, grandTotalPaisa - paidNowPaisa);
+  const splitValid = !splitMode || (paidNowPaisa > 0 && paidNowPaisa < grandTotalPaisa);
+
   const canSubmit =
     !submitting &&
+    splitValid &&
     (mode === "existing" ? Boolean(selectedCustomer) : newName.trim().length > 0);
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!canSubmit) return;
+    const basePayload = {
+      isSplit: splitMode,
+      ...(splitMode ? { paidNowPaisa, paidNowMethod } : {}),
+      creditAuthorizedBy: authorizedBy.trim() || null,
+      creditNote: creditNote.trim() || null,
+    };
     if (mode === "existing" && selectedCustomer) {
-      onConfirmCredit({ creditCustomerId: selectedCustomer.id });
+      onConfirmCredit({ creditCustomerId: selectedCustomer.id, ...basePayload });
     } else {
       onConfirmCredit({
         newCustomerName: newName.trim(),
         newCustomerPhone: newPhone.trim() || null,
+        ...basePayload,
       });
     }
   }
@@ -260,17 +300,94 @@ export const CreditCheckoutPanel = React.memo(function CreditCheckoutPanel({
     >
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-sm font-bold text-amber-300">
-          <BookOpen className="h-4 w-4 shrink-0" />
-          Put Bill on Credit / Khata
+          {splitMode ? (
+            <SplitSquareHorizontal className="h-4 w-4 shrink-0" />
+          ) : (
+            <BookOpen className="h-4 w-4 shrink-0" />
+          )}
+          {splitMode ? "Split Payment (Pay Now + Credit / Khata)" : "Put Full Bill on Credit / Khata"}
         </div>
         <button
           type="button"
           onClick={onCancel}
           className="text-xs font-semibold text-slate-400 hover:text-white transition-colors"
         >
-          Cancel
+          Back
         </button>
       </div>
+
+      {/* Split Payment Section: Amount Paid Now + Method + Live Auto-Calculated Remainder */}
+      {splitMode && (
+        <div className="rounded-xl border border-emerald-500/35 bg-slate-900/80 p-3 space-y-3">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label htmlFor="splitPaidNowInput" className="block text-[11px] font-semibold text-emerald-300 mb-1">
+                Amount Paid Now (NPR) <span className="text-rose-400">*</span>
+              </label>
+              <input
+                id="splitPaidNowInput"
+                type="text"
+                inputMode="decimal"
+                value={paidNowStr}
+                onChange={(e) => {
+                  const raw = e.target.value.replace(/[^0-9.]/g, "");
+                  const parts = raw.split(".");
+                  setPaidNowStr(parts.length > 2 ? `${parts[0]}.${parts.slice(1).join("")}` : raw);
+                }}
+                placeholder={`e.g. ${Math.floor(paisaToRupees(grandTotalPaisa) / 2)}`}
+                autoFocus
+                required
+                className="h-9 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 text-sm font-mono font-bold text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none tabular-nums"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                Paid Now Via
+              </label>
+              <div className="grid grid-cols-4 gap-1">
+                {PAID_NOW_METHODS.map((m) => (
+                  <button
+                    key={m.value}
+                    type="button"
+                    onClick={() => setPaidNowMethod(m.value)}
+                    className={`h-9 rounded-lg border text-[11px] font-semibold transition-colors ${
+                      paidNowMethod === m.value
+                        ? "border-emerald-500 bg-emerald-500 text-slate-950"
+                        : "border-slate-700 bg-slate-950 text-slate-300 hover:border-slate-600"
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2 rounded-xl border border-slate-800 bg-slate-950/90 p-2.5 text-center text-xs">
+            <div>
+              <div className="text-[10px] text-slate-400 uppercase">Total Bill</div>
+              <div className="font-mono font-bold text-white tabular-nums">{formatNpr(grandTotalPaisa)}</div>
+            </div>
+            <div>
+              <div className="text-[10px] text-emerald-300 uppercase">Paid Now</div>
+              <div className="font-mono font-bold text-emerald-400 tabular-nums">{formatNpr(paidNowPaisa)}</div>
+            </div>
+            <div>
+              <div className="text-[10px] text-amber-300 uppercase">To Credit / Khata</div>
+              <div className="font-mono font-bold text-amber-300 tabular-nums">
+                {formatNpr(remainingCreditPaisa)}
+              </div>
+            </div>
+          </div>
+
+          {paidNowStr.trim() !== "" && paidNowPaisa >= grandTotalPaisa && (
+            <div className="text-[11px] text-rose-300">
+              Amount Paid Now must be less than Total Bill ({formatNpr(grandTotalPaisa)}). Use &ldquo;Paid in Full&rdquo; instead.
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Mode Switch: Existing Customer vs Quick New Customer */}
       <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-slate-900 p-1 border border-slate-800">
@@ -402,6 +519,36 @@ export const CreditCheckoutPanel = React.memo(function CreditCheckoutPanel({
         </div>
       )}
 
+      {/* Optional Dispute-Proof Authorization & Note */}
+      <div className="grid gap-2.5 sm:grid-cols-2 border-t border-slate-800/80 pt-3">
+        <div>
+          <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+            Authorized By <span className="text-slate-500">(optional)</span>
+          </label>
+          <input
+            type="text"
+            value={authorizedBy}
+            onChange={(e) => setAuthorizedBy(e.target.value)}
+            placeholder="Manager name"
+            maxLength={100}
+            className="h-9 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 text-xs text-white placeholder:text-slate-500 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500"
+          />
+        </div>
+        <div>
+          <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+            Note <span className="text-slate-500">(optional)</span>
+          </label>
+          <input
+            type="text"
+            value={creditNote}
+            onChange={(e) => setCreditNote(e.target.value)}
+            placeholder="e.g. Will pay tomorrow"
+            maxLength={200}
+            className="h-9 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 text-xs text-white placeholder:text-slate-500 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500"
+          />
+        </div>
+      </div>
+
       {error && (
         <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
           {error}
@@ -414,9 +561,11 @@ export const CreditCheckoutPanel = React.memo(function CreditCheckoutPanel({
         disabled={!canSubmit}
         className="w-full h-11 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold"
       >
-        <BookOpen className="h-4 w-4" />
+        {splitMode ? <Banknote className="h-4 w-4" /> : <BookOpen className="h-4 w-4" />}
         {submitting
-          ? "Saving to Credit / Khata..."
+          ? "Saving..."
+          : splitMode
+          ? `Confirm Split (${formatNpr(paidNowPaisa)} Now + ${formatNpr(remainingCreditPaisa)} Credit)`
           : `Save ${formatNpr(grandTotalPaisa)} to Credit / Khata`}
       </Button>
     </form>
