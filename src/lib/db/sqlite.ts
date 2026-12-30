@@ -18,8 +18,11 @@ export function isServerlessRuntime(): boolean {
   return Boolean(
     process.env.NETLIFY ||
       process.env.VERCEL ||
+      process.env.CF_PAGES ||
+      process.env.CLOUDFLARE_WORKERS ||
       process.env.AWS_LAMBDA_FUNCTION_NAME ||
-      process.env.LAMBDA_TASK_ROOT
+      process.env.LAMBDA_TASK_ROOT ||
+      (typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers")
   );
 }
 
